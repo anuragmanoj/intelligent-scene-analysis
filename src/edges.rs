@@ -146,6 +146,24 @@ pub struct SobelOutput {
     pub magnitude: ImageF32,
 }
 
+#[inline]
+fn sobel_3x3(
+    r0: &[f32],
+    r1: &[f32],
+    r2: &[f32],
+    xl: usize,
+    x: usize,
+    xr: usize,
+) -> (f32, f32, f32) {
+    let dx = (f64::from(r0[xr]) - f64::from(r0[xl]))
+        + 2.0 * (f64::from(r1[xr]) - f64::from(r1[xl]))
+        + (f64::from(r2[xr]) - f64::from(r2[xl]));
+    let dy = (f64::from(r2[xl]) - f64::from(r0[xl]))
+        + 2.0 * (f64::from(r2[x]) - f64::from(r0[x]))
+        + (f64::from(r2[xr]) - f64::from(r0[xr]));
+    (dx as f32, dy as f32, dx.hypot(dy) as f32)
+}
+
 /// Computes 3x3 Sobel gradients `(Gx, Gy)` and magnitude using clamped borders.
 pub fn sobel_gradients(image: &ImageF32) -> Result<SobelOutput, SceneError> {
     let w = image.width();
@@ -165,46 +183,33 @@ pub fn sobel_gradients(image: &ImageF32) -> Result<SobelOutput, SceneError> {
         let row_off = y * w;
 
         if w >= 3 {
-            // Left border (x = 0)
-            let dx0 = (-r0[0] + r0[1]) + 2.0 * (-r1[0] + r1[1]) + (-r2[0] + r2[1]);
-            let dy0 = (-r0[0] - 2.0 * r0[0] - r0[1]) + (r2[0] + 2.0 * r2[0] + r2[1]);
+            let (dx0, dy0, m0) = sobel_3x3(r0, r1, r2, 0, 0, 1);
             gx[row_off] = dx0;
             gy[row_off] = dy0;
-            magnitude[row_off] = dx0.hypot(dy0);
+            magnitude[row_off] = m0;
 
-            // Fast interior (x in 1..w-1)
             for x in 1..(w - 1) {
-                let dx = (-r0[x - 1] + r0[x + 1])
-                    + 2.0 * (-r1[x - 1] + r1[x + 1])
-                    + (-r2[x - 1] + r2[x + 1]);
-                let dy =
-                    (-r0[x - 1] - 2.0 * r0[x] - r0[x + 1]) + (r2[x - 1] + 2.0 * r2[x] + r2[x + 1]);
+                let (dx, dy, m) = sobel_3x3(r0, r1, r2, x - 1, x, x + 1);
                 let idx = row_off + x;
                 gx[idx] = dx;
                 gy[idx] = dy;
-                magnitude[idx] = dx.hypot(dy);
+                magnitude[idx] = m;
             }
 
-            // Right border (x = w - 1)
             let last = w - 1;
-            let dx1 = (-r0[last - 1] + r0[last])
-                + 2.0 * (-r1[last - 1] + r1[last])
-                + (-r2[last - 1] + r2[last]);
-            let dy1 = (-r0[last - 1] - 2.0 * r0[last] - r0[last])
-                + (r2[last - 1] + 2.0 * r2[last] + r2[last]);
+            let (dx1, dy1, m1) = sobel_3x3(r0, r1, r2, last - 1, last, last);
             gx[row_off + last] = dx1;
             gy[row_off + last] = dy1;
-            magnitude[row_off + last] = dx1.hypot(dy1);
+            magnitude[row_off + last] = m1;
         } else {
             for x in 0..w {
                 let xl = x.saturating_sub(1);
                 let xr = (x + 1).min(w - 1);
-                let dx = (-r0[xl] + r0[xr]) + 2.0 * (-r1[xl] + r1[xr]) + (-r2[xl] + r2[xr]);
-                let dy = (-r0[xl] - 2.0 * r0[x] - r0[xr]) + (r2[xl] + 2.0 * r2[x] + r2[xr]);
+                let (dx, dy, m) = sobel_3x3(r0, r1, r2, xl, x, xr);
                 let idx = row_off + x;
                 gx[idx] = dx;
                 gy[idx] = dy;
-                magnitude[idx] = dx.hypot(dy);
+                magnitude[idx] = m;
             }
         }
     }

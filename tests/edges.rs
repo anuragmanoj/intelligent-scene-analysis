@@ -59,10 +59,14 @@ fn sobel_matches_analytical_linear_ramp() {
         }
     }
 
-    // Tiny 1x1 and 2x2 images never panic.
-    let one = ImageF32::new(1, 1, 100.0).unwrap();
-    let one_out = sobel_gradients(&one).unwrap();
-    assert_eq!(one_out.magnitude.as_slice(), &[0.0]);
+    // Tiny 1x1 and constant f32::MAX images across widths 1, 2, 3 produce exact zero gradients without NaN.
+    for w_test in [1usize, 2, 3] {
+        let max_img = ImageF32::new(w_test, 3, f32::MAX).unwrap();
+        let max_out = sobel_gradients(&max_img).unwrap();
+        assert!(max_out.gx.as_slice().iter().all(|&v| v == 0.0));
+        assert!(max_out.gy.as_slice().iter().all(|&v| v == 0.0));
+        assert!(max_out.magnitude.as_slice().iter().all(|&v| v == 0.0));
+    }
 }
 
 #[test]
