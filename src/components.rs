@@ -40,13 +40,9 @@ impl UnionFind {
     }
 
     fn make_set(&mut self) -> Result<u32, SceneError> {
-        let len = self.parent.len();
-        if len >= u32::MAX as usize {
-            return Err(SceneError::InvalidParameter(
-                "provisional label count exceeds u32::MAX",
-            ));
-        }
-        let id = len as u32;
+        let id = u32::try_from(self.parent.len()).map_err(|_| {
+            SceneError::InvalidParameter("provisional label count exceeds u32::MAX")
+        })?;
         self.parent.push(id);
         self.rank.push(0);
         Ok(id)
@@ -113,7 +109,14 @@ pub fn connected_components_8(
     let w = mask.width();
     let h = mask.height();
     let src = mask.as_slice();
-    let mut labels = vec![0u32; w * h];
+    let mut labels = Vec::new();
+    labels
+        .try_reserve_exact(src.len())
+        .map_err(|_| SceneError::DimensionOverflow {
+            width: w,
+            height: h,
+        })?;
+    labels.resize(src.len(), 0u32);
     let mut uf = UnionFind::new();
 
     // Pass 1: provisional labeling and equivalence recording across 8-connected past neighbors.

@@ -10,7 +10,7 @@ use intelligent_scene_analysis::{
     canny_edges, compute_brief, connected_components_8, disparity_to_depth,
     estimate_homography_ransac, fast9_corners, harris_corners, match_brief, read_pgm_file,
     stereo_sad_disparity, write_pgm_file, BriefDesc, BriefPattern, CannyConfig, FastConfig,
-    GrayImage, HarrisConfig, RansacConfig, StereoConfig,
+    GrayImage, HarrisConfig, RansacConfig, SceneError, StereoConfig,
 };
 
 fn usage() -> &'static str {
@@ -71,14 +71,20 @@ fn run_edges(args: &[String]) -> Result<String, String> {
 
 type PointPairs = (Vec<[f64; 2]>, Vec<[f64; 2]>);
 
-fn parse_points_csv(path: &str) -> Result<PointPairs, String> {
-    let content = fs::read_to_string(path).map_err(|e| format!("failed reading {path}: {e}"))?;
+fn parse_points_csv_str(content: &str) -> Result<PointPairs, String> {
     let mut src = Vec::new();
     let mut dst = Vec::new();
+    let mut saw_first_record = false;
     for (line_no, raw) in content.lines().enumerate() {
         let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with("sx,") {
+        if line.is_empty() || line.starts_with('#') {
             continue;
+        }
+        if !saw_first_record {
+            saw_first_record = true;
+            if line == "sx,sy,dx,dy" {
+                continue;
+            }
         }
         let cols: Vec<&str> = line.split(',').map(str::trim).collect();
         if cols.len() != 4 {
@@ -102,9 +108,40 @@ fn parse_points_csv(path: &str) -> Result<PointPairs, String> {
     Ok((src, dst))
 }
 
-fn format_homography_json(h: &[f64; 9]) -> String {
-    let parts: Vec<String> = h.iter().map(|v| format!("{v:.12}")).collect();
-    format!("[{}]", parts.join(","))
+fn parse_points_csv(path: &str) -> Result<PointPairs, String> {
+    let content = fs::read_to_string(path).map_err(|e| format!("failed reading {path}: {e}"))?;
+    parse_points_csv_str(&content)
+}
+
+fn format_homography_json(h: &[f64; 9]) -> Result<String, String> {
+    let mut parts = Vec::with_capacity(9);
+    for &v in h {
+        if !v.is_finite() {
+            return Err("non-finite homography coefficient".to_string());
+        }
+        parts.push(format!("{v}"));
+    }
+    Ok(format!("[{}]", parts.join(",")))
+}
+
+fn validate_ransac_config(cfg: RansacConfig) -> Result<(), String> {
+    if cfg.iterations == 0 {
+        return Err("invalid parameter: iterations must be >= 1".to_string());
+    }
+    let thresh_sq = cfg.inlier_threshold_px * cfg.inlier_threshold_px;
+    if !cfg.inlier_threshold_px.is_finite()
+        || cfg.inlier_threshold_px <= 0.0
+        || !thresh_sq.is_finite()
+    {
+        return Err(
+            "invalid parameter: inlier_threshold_px must be finite, > 0.0, and square without overflow"
+                .to_string(),
+        );
+    }
+    if cfg.min_inliers < 4 {
+        return Err("invalid parameter: min_inliers must be >= 4".to_string());
+    }
+    Ok(())
 }
 
 fn run_match(args: &[String]) -> Result<String, String> {
@@ -145,6 +182,8 @@ fn run_match(args: &[String]) -> Result<String, String> {
         i += 1;
     }
 
+    validate_ransac_config(ransac_cfg)?;
+
     if let Some(csv) = points_csv {
         if left_path.is_some() || right_path.is_some() {
             return Err("cannot combine --points-csv with --left/--right".to_string());
@@ -153,17 +192,17 @@ fn run_match(args: &[String]) -> Result<String, String> {
         let t0 = Instant::now();
         let res = estimate_homography_ransac(&src, &dst, ransac_cfg).map_err(|e| e.to_string())?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let h_json = format_homography_json(&res.homography.0)?;
         let mask_json: Vec<&str> = res
             .inliers
             .iter()
             .map(|&b| if b { "true" } else { "false" })
             .collect();
         return Ok(format!(
-            "{{\"matches\":{},\"inlier_count\":{},\"rmse_px\":{:.6},\"homography\":{},\"inliers\":[{}],\"elapsed_ms\":{elapsed_ms:.3}}}",
+            "{{\"matches\":{},\"inlier_count\":{},\"rmse_px\":{:.6},\"homography\":{h_json},\"inliers\":[{}],\"elapsed_ms\":{elapsed_ms:.3}}}",
             src.len(),
             res.inlier_count,
             res.rmse_px,
-            format_homography_json(&res.homography.0),
             mask_json.join(",")
         ));
     }
@@ -213,13 +252,18 @@ fn run_match(args: &[String]) -> Result<String, String> {
 
     let ransac_json = if src_pts.len() >= ransac_cfg.min_inliers {
         match estimate_homography_ransac(&src_pts, &dst_pts, ransac_cfg) {
-            Ok(r) => format!(
-                ",\"inlier_count\":{},\"rmse_px\":{:.6},\"homography\":{}",
-                r.inlier_count,
-                r.rmse_px,
-                format_homography_json(&r.homography.0)
-            ),
-            Err(_) => ",\"inlier_count\":0,\"rmse_px\":null,\"homography\":null".to_string(),
+            Ok(r) => {
+                let h_json = format_homography_json(&r.homography.0)?;
+                format!(
+                    ",\"inlier_count\":{},\"rmse_px\":{:.6},\"homography\":{h_json}",
+                    r.inlier_count, r.rmse_px
+                )
+            }
+            Err(SceneError::DegenerateGeometry(_))
+            | Err(SceneError::InsufficientMatches { .. }) => {
+                ",\"inlier_count\":0,\"rmse_px\":null,\"homography\":null".to_string()
+            }
+            Err(err) => return Err(err.to_string()),
         }
     } else {
         ",\"inlier_count\":0,\"rmse_px\":null,\"homography\":null".to_string()
@@ -405,9 +449,17 @@ fn synthetic_bench_inputs(w: usize, h: usize) -> Result<(GrayImage, GrayImage, G
     let len = w
         .checked_mul(h)
         .ok_or_else(|| "benchmark image dimensions overflow usize".to_string())?;
-    let mut left = Vec::with_capacity(len);
-    let mut right = Vec::with_capacity(len);
-    let mut mask = vec![0u8; len];
+    let mut left = Vec::new();
+    left.try_reserve_exact(len)
+        .map_err(|_| "benchmark left image allocation exceeds addressable memory".to_string())?;
+    let mut right = Vec::new();
+    right
+        .try_reserve_exact(len)
+        .map_err(|_| "benchmark right image allocation exceeds addressable memory".to_string())?;
+    let mut mask = Vec::new();
+    mask.try_reserve_exact(len)
+        .map_err(|_| "benchmark mask allocation exceeds addressable memory".to_string())?;
+    mask.resize(len, 0u8);
     let shift = 8.0f64;
     for y in 0..h {
         for x in 0..w {
@@ -529,7 +581,7 @@ fn run_bench(args: &[String]) -> Result<String, String> {
                 [f64::from(k.x), f64::from(k.y)]
             })
             .collect();
-        if let Ok(r) = estimate_homography_ransac(
+        match estimate_homography_ransac(
             &src_pts,
             &dst_pts,
             RansacConfig {
@@ -539,7 +591,12 @@ fn run_bench(args: &[String]) -> Result<String, String> {
                 min_inliers: 4,
             },
         ) {
-            inliers = r.inlier_count;
+            Ok(r) => inliers = r.inlier_count,
+            Err(SceneError::DegenerateGeometry(_))
+            | Err(SceneError::InsufficientMatches { .. }) => {
+                inliers = 0;
+            }
+            Err(err) => return Err(err.to_string()),
         }
     }
     let features_ms = t1.elapsed().as_secs_f64() * 1000.0;
@@ -587,7 +644,16 @@ fn dispatch(args: &[String]) -> Result<String, String> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args = Vec::new();
+    for raw in env::args_os().skip(1) {
+        match raw.into_string() {
+            Ok(s) => args.push(s),
+            Err(_) => {
+                let _ = writeln!(io::stderr(), "error: CLI arguments must be valid UTF-8");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     match dispatch(&args) {
         Ok(out) => {
             let mut stdout = io::stdout().lock();
@@ -601,5 +667,57 @@ fn main() -> ExitCode {
             let _ = writeln!(io::stderr(), "error: {msg}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_parser_accepts_only_first_header_and_rejects_malformed_or_repeated() {
+        let valid = "# comment\nsx,sy,dx,dy\n1,2,3,4\n";
+        let (s, d) = parse_points_csv_str(valid).unwrap();
+        assert_eq!(s, vec![[1.0, 2.0]]);
+        assert_eq!(d, vec![[3.0, 4.0]]);
+
+        let repeated = "sx,sy,dx,dy\n1,2,3,4\nsx,sy,dx,dy\n";
+        assert!(parse_points_csv_str(repeated).is_err());
+
+        let malformed = "sx,bad,header\n1,2,3,4\n";
+        assert!(parse_points_csv_str(malformed).is_err());
+    }
+
+    #[test]
+    fn homography_json_preserves_small_nonzero_and_rejects_nonfinite() {
+        let h = [1.0e-15, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let json = format_homography_json(&h).unwrap();
+        assert!(json.contains("1e-15") || json.contains("0.000000000000001"));
+        let bad = [f64::NAN, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        assert!(format_homography_json(&bad).is_err());
+    }
+
+    #[test]
+    fn synthetic_bench_inputs_rejects_unallocatable_dimensions() {
+        assert!(synthetic_bench_inputs(usize::MAX, 1).is_err());
+        assert!(synthetic_bench_inputs(0, 10).is_err());
+    }
+
+    #[test]
+    fn match_validates_ransac_config_even_with_zero_matches() {
+        let args: Vec<String> = [
+            "match",
+            "--left",
+            "missing_a.pgm",
+            "--right",
+            "missing_b.pgm",
+            "--ransac-iters",
+            "0",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let err = dispatch(&args).unwrap_err();
+        assert!(err.contains("iterations"));
     }
 }
