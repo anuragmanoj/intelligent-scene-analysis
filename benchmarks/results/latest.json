@@ -1,0 +1,69 @@
+{
+  "repo": "anuragmanoj/intelligent-scene-analysis",
+  "release_build_s": 1.764,
+  "all_passed": true,
+  "correctness": {
+    "canny": {
+      "vertical_rows_detected": 116,
+      "horizontal_cols_detected": 116,
+      "multi_edge_scanlines": 0,
+      "max_localization_error_px": 0,
+      "target_max_px": 1,
+      "passed": true
+    },
+    "ransac": {
+      "total_points": 100,
+      "outlier_ratio": 0.3,
+      "inlier_count": 70,
+      "true_inliers_marked": 70,
+      "mask_consistent": true,
+      "false_outlier_inliers": 0,
+      "reported_rmse_px": 0.143293,
+      "true_inlier_rmse_px": 0.029629,
+      "target_max_rmse_px": 0.5,
+      "passed": true
+    },
+    "stereo": {
+      "true_disparity_px": 10.25,
+      "valid_interior_ratio": 1.0,
+      "mae_px": 0.084783,
+      "target_max_mae_px": 0.25,
+      "passed": true
+    },
+    "ccl": {
+      "component_count": 80,
+      "python_count": 80,
+      "exact_count_area_bbox_centroid_match": true,
+      "python_ccl_ms": 17.077,
+      "rust_ccl_subprocess_ms": 4.121,
+      "passed": true
+    }
+  },
+  "benchmark_640x480": {
+    "resolution": "640x480",
+    "runs": 3,
+    "python_edges_ms": 510.2,
+    "python_features_ms": 551.07,
+    "python_stereo_ms": 1504.46,
+    "python_ccl_ms": 17.08,
+    "python_total_ms": 2582.8,
+    "python_edge_pixels": 63117,
+    "python_matches": 250,
+    "python_valid_disparities": 303721,
+    "rust_edges_median_ms": 6.93,
+    "rust_features_median_ms": 28.85,
+    "rust_stereo_median_ms": 10.07,
+    "rust_ccl_median_ms": 0.3,
+    "rust_internal_median_ms": 46.12,
+    "rust_subprocess_median_ms": 49.77,
+    "rust_edge_pixels": 62913,
+    "rust_matches": 222,
+    "rust_inliers": 221,
+    "rust_valid_disparities": 303721,
+    "outputs_validated": true,
+    "end_to_end_speedup": 51.89,
+    "compute_speedup": 56.0,
+    "target_min_speedup": 10.0,
+    "passed": true
+  }
+}

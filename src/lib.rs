@@ -3,11 +3,14 @@
 
 use std::fmt;
 
+pub mod components;
 pub mod edges;
 pub mod features;
 pub mod geometry;
 pub mod image;
 pub mod stereo;
+
+pub use components::{connected_components, connected_components_8, CclResult, ComponentStats};
 
 pub use edges::{
     canny_edges, gaussian_blur, gaussian_kernel_1d, sobel_gradients, CannyConfig, SobelOutput,
