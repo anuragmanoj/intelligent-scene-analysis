@@ -1,8 +1,10 @@
 //! Corner detectors (Harris, FAST-9), BRIEF-256 binary descriptors, and Hamming matching.
 
+use std::f64::consts::TAU;
+
 use crate::edges::{gaussian_blur, sobel_gradients};
 use crate::image::{BorderMode, GrayImage, ImageF32};
-use crate::SceneError;
+use crate::{SceneError, SplitMix64};
 
 /// Detected 2D feature keypoint with corner strength response.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -323,4 +325,169 @@ pub fn fast9_corners(image: &GrayImage, config: FastConfig) -> Vec<Keypoint> {
     }
 
     nms_3x3_keypoints(&scores, w, h, 3, 0.0, config.max_keypoints)
+}
+
+/// Half-width of the 31x31 BRIEF sampling patch (`2 * 15 + 1 = 31`).
+pub const BRIEF_PATCH_RADIUS: usize = 15;
+
+/// Deterministic set of 256 point-pair offsets `(dx1, dy1, dx2, dy2)` within `[-15, 15]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BriefPattern {
+    pairs: [(i8, i8, i8, i8); 256],
+}
+
+impl BriefPattern {
+    /// Generates 256 deterministic Gaussian-distributed point pairs in a `31x31` patch.
+    pub fn new(seed: u64) -> Self {
+        let mut rng = SplitMix64::new(seed);
+        let sigma = 31.0 / 5.0;
+        let mut pairs = [(0i8, 0i8, 0i8, 0i8); 256];
+        let r = BRIEF_PATCH_RADIUS as f64;
+
+        let sample_coord = |rng: &mut SplitMix64| -> (i8, i8) {
+            let u1 = rng.next_f64_unit().max(1.0e-12);
+            let u2 = rng.next_f64_unit();
+            let mag = (-2.0 * u1.ln()).sqrt() * sigma;
+            let x = (mag * (TAU * u2).cos()).round().clamp(-r, r) as i8;
+            let y = (mag * (TAU * u2).sin()).round().clamp(-r, r) as i8;
+            (x, y)
+        };
+
+        for slot in &mut pairs {
+            loop {
+                let (x1, y1) = sample_coord(&mut rng);
+                let (x2, y2) = sample_coord(&mut rng);
+                if (x1, y1) != (x2, y2) {
+                    *slot = (x1, y1, x2, y2);
+                    break;
+                }
+            }
+        }
+        Self { pairs }
+    }
+
+    /// Returns the 256 `(dx1, dy1, dx2, dy2)` offset pairs.
+    #[inline]
+    pub fn pairs(&self) -> &[(i8, i8, i8, i8); 256] {
+        &self.pairs
+    }
+}
+
+impl Default for BriefPattern {
+    fn default() -> Self {
+        Self::new(0x4252_4945_465f_3235)
+    }
+}
+
+/// Computes BRIEF-256 descriptors for keypoints with a full `31x31` patch inside `image`.
+///
+/// Keypoints within `BRIEF_PATCH_RADIUS` (`15` px) of any border or with non-finite coordinates
+/// are discarded; surviving `(Keypoint, BriefDesc)` pairs preserve input order.
+pub fn compute_brief(
+    image: &GrayImage,
+    keypoints: &[Keypoint],
+    pattern: &BriefPattern,
+) -> Result<Vec<(Keypoint, BriefDesc)>, SceneError> {
+    let w = image.width();
+    let h = image.height();
+    if w <= 2 * BRIEF_PATCH_RADIUS || h <= 2 * BRIEF_PATCH_RADIUS || keypoints.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let blurred = gaussian_blur(&image.to_f32(), 1.0, BorderMode::Clamp)?;
+    let data = blurred.as_slice();
+    let r = BRIEF_PATCH_RADIUS;
+    let min_coord = r as f64;
+    let max_x = (w - 1 - r) as f64;
+    let max_y = (h - 1 - r) as f64;
+
+    let mut out = Vec::with_capacity(keypoints.len());
+    for &kp in keypoints {
+        if !kp.x.is_finite() || !kp.y.is_finite() {
+            continue;
+        }
+        let rx = f64::from(kp.x).round();
+        let ry = f64::from(kp.y).round();
+        if rx < min_coord || rx > max_x || ry < min_coord || ry > max_y {
+            continue;
+        }
+        let ix = rx as usize;
+        let iy = ry as usize;
+        if ix < r || iy < r || ix + r >= w || iy + r >= h {
+            continue;
+        }
+
+        let mut words = [0u64; 4];
+        for (bit_idx, &(dx1, dy1, dx2, dy2)) in pattern.pairs.iter().enumerate() {
+            let x1 = (ix as isize + isize::from(dx1)) as usize;
+            let y1 = (iy as isize + isize::from(dy1)) as usize;
+            let x2 = (ix as isize + isize::from(dx2)) as usize;
+            let y2 = (iy as isize + isize::from(dy2)) as usize;
+            if data[y1 * w + x1] < data[y2 * w + x2] {
+                words[bit_idx >> 6] |= 1u64 << (bit_idx & 63);
+            }
+        }
+        out.push((kp, BriefDesc(words)));
+    }
+    Ok(out)
+}
+
+/// Brute-force Hamming matcher with Lowe's ratio test (`d1 < ratio * d2`).
+///
+/// When `train.len() < 2`, the ratio test is skipped and only `max_dist` (if provided) applies.
+pub fn match_brief(
+    query: &[BriefDesc],
+    train: &[BriefDesc],
+    ratio: f32,
+    max_dist: Option<u32>,
+) -> Result<Vec<Match>, SceneError> {
+    if !ratio.is_finite() || ratio <= 0.0 || ratio > 1.0 {
+        return Err(SceneError::InvalidParameter(
+            "Lowe ratio must be finite and in (0.0, 1.0]",
+        ));
+    }
+    if query.is_empty() || train.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut matches = Vec::new();
+    if train.len() == 1 {
+        for (qi, qd) in query.iter().enumerate() {
+            let dist = qd.hamming_distance(&train[0]);
+            if max_dist.is_none_or(|m| dist <= m) {
+                matches.push(Match {
+                    query_idx: qi,
+                    train_idx: 0,
+                    dist,
+                });
+            }
+        }
+    } else {
+        let ratio_f64 = f64::from(ratio);
+        for (qi, qd) in query.iter().enumerate() {
+            let mut best_idx = 0usize;
+            let mut d1 = u32::MAX;
+            let mut d2 = u32::MAX;
+            for (ti, td) in train.iter().enumerate() {
+                let d = qd.hamming_distance(td);
+                if d < d1 {
+                    d2 = d1;
+                    d1 = d;
+                    best_idx = ti;
+                } else if d < d2 {
+                    d2 = d;
+                }
+            }
+            if f64::from(d1) < ratio_f64 * f64::from(d2) && max_dist.is_none_or(|m| d1 <= m) {
+                matches.push(Match {
+                    query_idx: qi,
+                    train_idx: best_idx,
+                    dist: d1,
+                });
+            }
+        }
+    }
+
+    matches.sort_by_key(|m| (m.dist, m.query_idx, m.train_idx));
+    Ok(matches)
 }

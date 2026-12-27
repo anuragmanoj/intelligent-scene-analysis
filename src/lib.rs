@@ -11,7 +11,8 @@ pub use edges::{
     canny_edges, gaussian_blur, gaussian_kernel_1d, sobel_gradients, CannyConfig, SobelOutput,
 };
 pub use features::{
-    fast9_corners, harris_corners, BriefDesc, FastConfig, HarrisConfig, Keypoint, Match,
+    compute_brief, fast9_corners, harris_corners, match_brief, BriefDesc, BriefPattern, FastConfig,
+    HarrisConfig, Keypoint, Match, BRIEF_PATCH_RADIUS,
 };
 pub use image::{
     decode_pgm_p5, decode_ppm_p6, encode_pgm_p5, encode_ppm_p6, read_pgm_file, read_ppm_file,
