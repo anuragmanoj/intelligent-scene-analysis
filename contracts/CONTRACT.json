@@ -1,7 +1,7 @@
 {
   "repo": "anuragmanoj/intelligent-scene-analysis",
   "version": 1,
-  "passes": false,
+  "passes": true,
   "safety_invariants": [
     "zero external Rust crates in Cargo.toml",
     "forbid(unsafe_code) across crate root and binary",
@@ -19,32 +19,32 @@
     {
       "issue": 1,
       "name": "Core Image & P5/P6 Codec",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 2,
       "name": "Filtering & Edge Detection",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 3,
       "name": "Corners & Binary Descriptors",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 4,
       "name": "Homography & RANSAC",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 5,
       "name": "Stereo Disparity & 3D Depth",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 6,
       "name": "Connected Components, CLI & Benchmarks",
-      "passes": false
+      "passes": true
     }
   ]
 }

@@ -1,0 +1,64 @@
+{
+  "repo": "anuragmanoj/intelligent-scene-analysis",
+  "release_build_s": 1.377,
+  "all_passed": true,
+  "correctness": {
+    "canny": {
+      "vertical_rows_detected": 116,
+      "horizontal_cols_detected": 116,
+      "max_localization_error_px": 0,
+      "target_max_px": 1,
+      "passed": true
+    },
+    "ransac": {
+      "total_points": 100,
+      "outlier_ratio": 0.3,
+      "inlier_count": 70,
+      "false_outlier_inliers": 0,
+      "reported_rmse_px": 0.143293,
+      "true_inlier_rmse_px": 0.029629,
+      "target_max_rmse_px": 0.5,
+      "passed": true
+    },
+    "stereo": {
+      "true_disparity_px": 10.25,
+      "valid_interior_ratio": 1.0,
+      "mae_px": 0.084783,
+      "target_max_mae_px": 0.25,
+      "passed": true
+    },
+    "ccl": {
+      "component_count": 80,
+      "python_count": 80,
+      "exact_count_area_bbox_centroid_match": true,
+      "python_ccl_ms": 16.196,
+      "rust_ccl_subprocess_ms": 3.7,
+      "passed": true
+    }
+  },
+  "benchmark_640x480": {
+    "resolution": "640x480",
+    "runs": 3,
+    "python_edges_ms": 497.16,
+    "python_features_ms": 565.01,
+    "python_stereo_ms": 1461.27,
+    "python_ccl_ms": 16.2,
+    "python_total_ms": 2539.63,
+    "python_edge_pixels": 63117,
+    "python_matches": 250,
+    "python_valid_disparities": 303721,
+    "rust_edges_ms": 6.571,
+    "rust_features_ms": 26.037,
+    "rust_stereo_ms": 9.85,
+    "rust_ccl_ms": 0.263,
+    "rust_internal_median_ms": 42.79,
+    "rust_subprocess_median_ms": 46.29,
+    "rust_edge_pixels": 62913,
+    "rust_matches": 222,
+    "rust_valid_disparities": 303721,
+    "end_to_end_speedup": 54.86,
+    "compute_speedup": 59.35,
+    "target_min_speedup": 10.0,
+    "passed": true
+  }
+}
