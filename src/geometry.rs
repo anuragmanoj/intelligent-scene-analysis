@@ -2,7 +2,7 @@
 
 use std::f64::consts::SQRT_2;
 
-use crate::SceneError;
+use crate::{SceneError, SplitMix64};
 
 const MIN_DET: f64 = 1.0e-9;
 const MIN_SCALE: f64 = 1.0e-12;
@@ -304,4 +304,224 @@ pub fn estimate_homography_dlt(
     }
 
     Ok(h)
+}
+
+/// Configuration for deterministic SplitMix64 RANSAC homography estimation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RansacConfig {
+    /// Number of minimal 4-point hypotheses to draw (`>= 1`).
+    pub iterations: usize,
+    /// Symmetric transfer error threshold in pixels (`> 0.0`).
+    pub inlier_threshold_px: f64,
+    /// Deterministic PRNG seed for 4-point sampling.
+    pub seed: u64,
+    /// Minimum inliers required to accept a model (`>= 4`).
+    pub min_inliers: usize,
+}
+
+impl Default for RansacConfig {
+    fn default() -> Self {
+        Self {
+            iterations: 500,
+            inlier_threshold_px: 3.0,
+            seed: 42,
+            min_inliers: 4,
+        }
+    }
+}
+
+/// Output of RANSAC homography estimation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RansacResult {
+    /// Refined homography fitted across all accepted inliers.
+    pub homography: Homography,
+    /// Boolean mask aligned with input correspondences (`true` = inlier).
+    pub inliers: Vec<bool>,
+    /// Number of accepted inliers.
+    pub inlier_count: usize,
+    /// Forward reprojection RMSE (in pixels) evaluated over accepted inliers.
+    pub rmse_px: f64,
+}
+
+fn is_quad_degenerate(pts: &[[f64; 2]; 4]) -> bool {
+    const TRIPLES: [(usize, usize, usize); 4] = [(0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)];
+    for (a, b, c) in TRIPLES {
+        let abx = pts[b][0] - pts[a][0];
+        let aby = pts[b][1] - pts[a][1];
+        let acx = pts[c][0] - pts[a][0];
+        let acy = pts[c][1] - pts[a][1];
+        let cross = (abx * acy - aby * acx).abs();
+        let edge_scale = (abx * abx + aby * aby) + (acx * acx + acy * acy);
+        if edge_scale <= 1.0e-18 || cross <= 1.0e-9 * edge_scale {
+            return true;
+        }
+    }
+    false
+}
+
+fn evaluate_model(
+    h: &Homography,
+    inv: &Homography,
+    src: &[[f64; 2]],
+    dst: &[[f64; 2]],
+    thresh_sq: f64,
+) -> (Vec<bool>, usize, f64) {
+    let mut mask = vec![false; src.len()];
+    let mut count = 0usize;
+    let mut err_sum = 0.0f64;
+    for ((&s, &d), slot) in src.iter().zip(dst.iter()).zip(mask.iter_mut()) {
+        if let Some(err_sq) = h.symmetric_transfer_error_sq(inv, s, d) {
+            if err_sq <= thresh_sq {
+                *slot = true;
+                count += 1;
+                err_sum += err_sq;
+            }
+        }
+    }
+    (mask, count, err_sum)
+}
+
+fn compute_forward_rmse(
+    h: &Homography,
+    src: &[[f64; 2]],
+    dst: &[[f64; 2]],
+    mask: &[bool],
+) -> Result<f64, SceneError> {
+    let mut sq_sum = 0.0f64;
+    let mut count = 0usize;
+    for ((&s, &d), &is_inlier) in src.iter().zip(dst.iter()).zip(mask.iter()) {
+        if !is_inlier {
+            continue;
+        }
+        let (fx, fy) = h.project(s[0], s[1]).ok_or(SceneError::DegenerateGeometry(
+            "inlier projected to infinity during RMSE calculation",
+        ))?;
+        let dx = fx - d[0];
+        let dy = fy - d[1];
+        sq_sum += dx * dx + dy * dy;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(SceneError::DegenerateGeometry("no inliers for RMSE"));
+    }
+    Ok((sq_sum / count as f64).sqrt())
+}
+
+/// Estimates a robust homography using 4-point Normalized DLT inside a deterministic RANSAC loop.
+pub fn estimate_homography_ransac(
+    src: &[[f64; 2]],
+    dst: &[[f64; 2]],
+    config: RansacConfig,
+) -> Result<RansacResult, SceneError> {
+    if src.len() != dst.len() {
+        return Err(SceneError::LengthMismatch {
+            expected: src.len(),
+            actual: dst.len(),
+        });
+    }
+    if config.iterations == 0 {
+        return Err(SceneError::InvalidParameter("iterations must be >= 1"));
+    }
+    if !config.inlier_threshold_px.is_finite() || config.inlier_threshold_px <= 0.0 {
+        return Err(SceneError::InvalidParameter(
+            "inlier_threshold_px must be finite and > 0.0",
+        ));
+    }
+    if config.min_inliers < 4 {
+        return Err(SceneError::InvalidParameter("min_inliers must be >= 4"));
+    }
+    if src.len() < config.min_inliers {
+        return Err(SceneError::InsufficientMatches {
+            found: src.len(),
+            required: config.min_inliers,
+        });
+    }
+    for (&[sx, sy], &[dx, dy]) in src.iter().zip(dst.iter()) {
+        if !sx.is_finite() || !sy.is_finite() || !dx.is_finite() || !dy.is_finite() {
+            return Err(SceneError::InvalidParameter(
+                "all correspondence coordinates must be finite",
+            ));
+        }
+    }
+
+    let n = src.len();
+    let thresh_sq = config.inlier_threshold_px * config.inlier_threshold_px;
+    let mut rng = SplitMix64::new(config.seed);
+
+    let mut best_h: Option<Homography> = None;
+    let mut best_mask: Vec<bool> = Vec::new();
+    let mut best_count = 0usize;
+    let mut best_err_sum = f64::INFINITY;
+
+    for _ in 0..config.iterations {
+        let mut idx = [0usize; 4];
+        for k in 0..4 {
+            loop {
+                let candidate = rng.gen_range(n);
+                if !idx[..k].contains(&candidate) {
+                    idx[k] = candidate;
+                    break;
+                }
+            }
+        }
+        let s_quad = [src[idx[0]], src[idx[1]], src[idx[2]], src[idx[3]]];
+        let d_quad = [dst[idx[0]], dst[idx[1]], dst[idx[2]], dst[idx[3]]];
+        if is_quad_degenerate(&s_quad) || is_quad_degenerate(&d_quad) {
+            continue;
+        }
+        let Ok(h) = estimate_homography_dlt(&s_quad, &d_quad) else {
+            continue;
+        };
+        let Some(inv) = h.invert() else {
+            continue;
+        };
+        let (mask, count, err_sum) = evaluate_model(&h, &inv, src, dst, thresh_sq);
+        if count > best_count || (count == best_count && count > 0 && err_sum < best_err_sum) {
+            best_h = Some(h);
+            best_mask = mask;
+            best_count = count;
+            best_err_sum = err_sum;
+        }
+    }
+
+    let mut final_h = best_h.ok_or(SceneError::DegenerateGeometry(
+        "no valid 4-point homography found during RANSAC",
+    ))?;
+    if best_count < config.min_inliers {
+        return Err(SceneError::DegenerateGeometry(
+            "RANSAC inlier count below min_inliers",
+        ));
+    }
+
+    // Refit Normalized DLT across all best inliers.
+    let inlier_src: Vec<[f64; 2]> = src
+        .iter()
+        .zip(best_mask.iter())
+        .filter_map(|(&p, &ok)| ok.then_some(p))
+        .collect();
+    let inlier_dst: Vec<[f64; 2]> = dst
+        .iter()
+        .zip(best_mask.iter())
+        .filter_map(|(&p, &ok)| ok.then_some(p))
+        .collect();
+
+    if let Ok(refined) = estimate_homography_dlt(&inlier_src, &inlier_dst) {
+        if let Some(ref_inv) = refined.invert() {
+            let (ref_mask, ref_count, ref_err) =
+                evaluate_model(&refined, &ref_inv, src, dst, thresh_sq);
+            if ref_count > best_count || (ref_count == best_count && ref_err <= best_err_sum) {
+                final_h = refined;
+                best_mask = ref_mask;
+                best_count = ref_count;
+            }
+        }
+    }
+
+    let rmse_px = compute_forward_rmse(&final_h, src, dst, &best_mask)?;
+    Ok(RansacResult {
+        homography: final_h,
+        inliers: best_mask,
+        inlier_count: best_count,
+        rmse_px,
+    })
 }

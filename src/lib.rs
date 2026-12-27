@@ -15,7 +15,10 @@ pub use features::{
     compute_brief, fast9_corners, harris_corners, match_brief, BriefDesc, BriefPattern, FastConfig,
     HarrisConfig, Keypoint, Match, BRIEF_PATCH_RADIUS,
 };
-pub use geometry::{estimate_homography_dlt, normalize_points, Homography};
+pub use geometry::{
+    estimate_homography_dlt, estimate_homography_ransac, normalize_points, Homography,
+    RansacConfig, RansacResult,
+};
 pub use image::{
     decode_pgm_p5, decode_ppm_p6, encode_pgm_p5, encode_ppm_p6, read_pgm_file, read_ppm_file,
     write_pgm_file, write_ppm_file, BorderMode, GrayImage, Image, ImageF32, RgbImage,
