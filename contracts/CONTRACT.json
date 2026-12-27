@@ -1,0 +1,50 @@
+{
+  "repo": "anuragmanoj/intelligent-scene-analysis",
+  "version": 1,
+  "passes": false,
+  "safety_invariants": [
+    "zero external Rust crates in Cargo.toml",
+    "forbid(unsafe_code) across crate root and binary",
+    "checked Image<T> dimensions (width > 0, height > 0, checked_mul) and explicit BorderMode sampling",
+    "deterministic SplitMix64 PRNG for BRIEF-256 and RANSAC; zero HashMap ordering in output paths",
+    "Canny step-edge localization <= 1 px",
+    "RANSAC homography reprojection RMSE < 0.5 px with 30% synthetic outliers",
+    "stereo disparity MAE < 0.25 px on synthetic textured sub-pixel shift",
+    "exact CCL component count and area parity vs pure-Python baseline",
+    "Rust release binary >= 10x faster than pure-Python baseline on 640x480 pipeline",
+    "clean release build < 3.0s"
+  ],
+  "verify_cmd": "cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --release && python3 benchmarks/bench.py --verify",
+  "milestones": [
+    {
+      "issue": 1,
+      "name": "Core Image & P5/P6 Codec",
+      "passes": false
+    },
+    {
+      "issue": 2,
+      "name": "Filtering & Edge Detection",
+      "passes": false
+    },
+    {
+      "issue": 3,
+      "name": "Corners & Binary Descriptors",
+      "passes": false
+    },
+    {
+      "issue": 4,
+      "name": "Homography & RANSAC",
+      "passes": false
+    },
+    {
+      "issue": 5,
+      "name": "Stereo Disparity & 3D Depth",
+      "passes": false
+    },
+    {
+      "issue": 6,
+      "name": "Connected Components, CLI & Benchmarks",
+      "passes": false
+    }
+  ]
+}
