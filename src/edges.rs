@@ -1,6 +1,9 @@
 //! Separable Gaussian filtering, 3x3 Sobel gradients, and Canny edge detection.
 
-use crate::image::{BorderMode, ImageF32};
+use std::collections::VecDeque;
+use std::f32::consts::{FRAC_PI_8, PI};
+
+use crate::image::{BorderMode, GrayImage, ImageF32};
 use crate::SceneError;
 
 const MAX_GAUSSIAN_SIGMA: f32 = 100.0;
@@ -211,4 +214,117 @@ pub fn sobel_gradients(image: &ImageF32) -> Result<SobelOutput, SceneError> {
         gy: ImageF32::from_vec(w, h, gy)?,
         magnitude: ImageF32::from_vec(w, h, magnitude)?,
     })
+}
+
+/// Configuration parameters for Canny edge detection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CannyConfig {
+    /// Gaussian smoothing standard deviation (`> 0.0`).
+    pub sigma: f32,
+    /// Lower hysteresis threshold (`>= 0.0`, `<= high_threshold`).
+    pub low_threshold: f32,
+    /// Upper hysteresis threshold (`> 0.0`).
+    pub high_threshold: f32,
+}
+
+impl Default for CannyConfig {
+    fn default() -> Self {
+        Self {
+            sigma: 1.4,
+            low_threshold: 20.0,
+            high_threshold: 60.0,
+        }
+    }
+}
+
+/// Runs Gaussian smoothing, Sobel gradients, 4-bin quantized NMS, and hysteresis BFS.
+///
+/// Output pixels are `255` for confirmed edges and `0` otherwise.
+pub fn canny_edges(image: &GrayImage, config: CannyConfig) -> Result<GrayImage, SceneError> {
+    if !config.low_threshold.is_finite()
+        || !config.high_threshold.is_finite()
+        || config.low_threshold < 0.0
+        || config.high_threshold <= 0.0
+        || config.low_threshold > config.high_threshold
+    {
+        return Err(SceneError::InvalidParameter(
+            "thresholds must be finite with 0.0 <= low_threshold <= high_threshold and high_threshold > 0.0",
+        ));
+    }
+
+    let blurred = gaussian_blur(&image.to_f32(), config.sigma, BorderMode::Clamp)?;
+    let sobel = sobel_gradients(&blurred)?;
+
+    let w = image.width();
+    let h = image.height();
+    let mut state = vec![0u8; w * h];
+    if w <= 2 || h <= 2 {
+        return GrayImage::from_vec(w, h, state);
+    }
+
+    let gx = sobel.gx.as_slice();
+    let gy = sobel.gy.as_slice();
+    let mag = sobel.magnitude.as_slice();
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+
+    // 4-bin quantized non-maximum suppression + initial strong/weak classification.
+    for y in 1..(h - 1) {
+        let row = y * w;
+        for x in 1..(w - 1) {
+            let idx = row + x;
+            let m = mag[idx];
+            if m < config.low_threshold || m <= 0.0 {
+                continue;
+            }
+            let mut angle = gy[idx].atan2(gx[idx]);
+            if angle < 0.0 {
+                angle += PI;
+            }
+            let (n1, n2) = if !(FRAC_PI_8..(7.0 * FRAC_PI_8)).contains(&angle) {
+                (mag[idx - 1], mag[idx + 1])
+            } else if angle < 3.0 * FRAC_PI_8 {
+                (mag[idx - w - 1], mag[idx + w + 1])
+            } else if angle < 5.0 * FRAC_PI_8 {
+                (mag[idx - w], mag[idx + w])
+            } else {
+                (mag[idx - w + 1], mag[idx + w - 1])
+            };
+
+            // `>= n1 && > n2` retains single-pixel ridges and breaks exact 2-pixel ties cleanly.
+            if m >= n1 && m > n2 {
+                if m >= config.high_threshold {
+                    state[idx] = 255;
+                    queue.push_back((x, y));
+                } else {
+                    state[idx] = 1;
+                }
+            }
+        }
+    }
+
+    // 8-connected hysteresis BFS from strong edge seeds.
+    while let Some((x, y)) = queue.pop_front() {
+        let y_min = y.saturating_sub(1);
+        let y_max = (y + 1).min(h - 1);
+        let x_min = x.saturating_sub(1);
+        let x_max = (x + 1).min(w - 1);
+        for ny in y_min..=y_max {
+            let nrow = ny * w;
+            for nx in x_min..=x_max {
+                let nidx = nrow + nx;
+                if state[nidx] == 1 {
+                    state[nidx] = 255;
+                    queue.push_back((nx, ny));
+                }
+            }
+        }
+    }
+
+    for px in &mut state {
+        if *px != 255 {
+            *px = 0;
+        }
+    }
+
+    GrayImage::from_vec(w, h, state)
 }
