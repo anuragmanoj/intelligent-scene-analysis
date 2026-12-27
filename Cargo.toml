@@ -1,0 +1,9 @@
+[package]
+name = "intelligent-scene-analysis"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency classical computer vision and scene analysis primitives in safe Rust"
+readme = "README.md"
+
+[dependencies]
