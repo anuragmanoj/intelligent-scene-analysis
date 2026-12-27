@@ -1,5 +1,8 @@
 //! Core image buffers, border sampling policies, and PGM/PPM (P5/P6) codecs.
 
+use std::fs;
+use std::path::Path;
+
 use crate::SceneError;
 
 /// Out-of-bounds pixel sampling policy.
@@ -297,4 +300,148 @@ impl RgbImage {
             data: out,
         }
     }
+}
+
+fn is_pnm_ws(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c)
+}
+
+fn skip_ws_and_comments(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() {
+        let b = bytes[*pos];
+        if is_pnm_ws(b) {
+            *pos += 1;
+        } else if b == b'#' {
+            *pos += 1;
+            while *pos < bytes.len() && bytes[*pos] != b'\n' {
+                *pos += 1;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn next_token<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a [u8], SceneError> {
+    skip_ws_and_comments(bytes, pos);
+    let start = *pos;
+    while *pos < bytes.len() && !is_pnm_ws(bytes[*pos]) && bytes[*pos] != b'#' {
+        *pos += 1;
+    }
+    if *pos == start {
+        return Err(SceneError::InvalidFormat(
+            "unexpected end of Netpbm header".to_string(),
+        ));
+    }
+    Ok(&bytes[start..*pos])
+}
+
+fn parse_usize_token(token: &[u8], field: &str) -> Result<usize, SceneError> {
+    let text = std::str::from_utf8(token)
+        .map_err(|_| SceneError::InvalidFormat(format!("non-UTF-8 {field} token")))?;
+    if !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(SceneError::InvalidFormat(format!(
+            "invalid integer for {field}: {text:?}"
+        )));
+    }
+    text.parse::<usize>()
+        .map_err(|_| SceneError::InvalidFormat(format!("{field} overflows usize: {text:?}")))
+}
+
+fn parse_pnm_header<'a>(
+    bytes: &'a [u8],
+    expected_magic: &[u8],
+    channels: usize,
+) -> Result<(usize, usize, &'a [u8]), SceneError> {
+    let mut pos = 0;
+    let magic = next_token(bytes, &mut pos)?;
+    if magic != expected_magic {
+        return Err(SceneError::InvalidFormat(format!(
+            "expected magic {:?}, got {:?}",
+            String::from_utf8_lossy(expected_magic),
+            String::from_utf8_lossy(magic)
+        )));
+    }
+    let width = parse_usize_token(next_token(bytes, &mut pos)?, "width")?;
+    let height = parse_usize_token(next_token(bytes, &mut pos)?, "height")?;
+    let maxval = parse_usize_token(next_token(bytes, &mut pos)?, "maxval")?;
+    if maxval != 255 {
+        return Err(SceneError::InvalidFormat(format!(
+            "unsupported maxval {maxval}: only 8-bit maxval=255 is supported"
+        )));
+    }
+    // Netpbm P5/P6 requires exactly one whitespace delimiter before binary raster bytes.
+    if pos >= bytes.len() || !is_pnm_ws(bytes[pos]) {
+        return Err(SceneError::InvalidFormat(
+            "missing single whitespace delimiter after maxval".to_string(),
+        ));
+    }
+    pos += 1;
+
+    let pixels = checked_len(width, height)?;
+    let expected = pixels
+        .checked_mul(channels)
+        .ok_or(SceneError::DimensionOverflow { width, height })?;
+    let raster = &bytes[pos..];
+    if raster.len() != expected {
+        return Err(SceneError::InvalidFormat(format!(
+            "raster byte length mismatch: expected {expected}, got {}",
+            raster.len()
+        )));
+    }
+    Ok((width, height, raster))
+}
+
+/// Encodes a grayscale image into binary PGM (`P5`) bytes.
+pub fn encode_pgm_p5(image: &GrayImage) -> Vec<u8> {
+    let header = format!("P5\n{} {}\n255\n", image.width(), image.height());
+    let mut out = Vec::with_capacity(header.len() + image.as_slice().len());
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(image.as_slice());
+    out
+}
+
+/// Decodes binary PGM (`P5`) bytes into a `GrayImage`.
+pub fn decode_pgm_p5(bytes: &[u8]) -> Result<GrayImage, SceneError> {
+    let (width, height, raster) = parse_pnm_header(bytes, b"P5", 1)?;
+    GrayImage::from_vec(width, height, raster.to_vec())
+}
+
+/// Encodes an RGB image into binary PPM (`P6`) bytes.
+pub fn encode_ppm_p6(image: &RgbImage) -> Vec<u8> {
+    let header = format!("P6\n{} {}\n255\n", image.width(), image.height());
+    let mut out = Vec::with_capacity(header.len() + image.as_slice().len());
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(image.as_slice());
+    out
+}
+
+/// Decodes binary PPM (`P6`) bytes into an `RgbImage`.
+pub fn decode_ppm_p6(bytes: &[u8]) -> Result<RgbImage, SceneError> {
+    let (width, height, raster) = parse_pnm_header(bytes, b"P6", 3)?;
+    RgbImage::from_vec(width, height, raster.to_vec())
+}
+
+/// Reads a binary PGM (`P5`) file from disk.
+pub fn read_pgm_file(path: impl AsRef<Path>) -> Result<GrayImage, SceneError> {
+    let bytes = fs::read(path)?;
+    decode_pgm_p5(&bytes)
+}
+
+/// Writes a binary PGM (`P5`) file to disk.
+pub fn write_pgm_file(path: impl AsRef<Path>, image: &GrayImage) -> Result<(), SceneError> {
+    fs::write(path, encode_pgm_p5(image))?;
+    Ok(())
+}
+
+/// Reads a binary PPM (`P6`) file from disk.
+pub fn read_ppm_file(path: impl AsRef<Path>) -> Result<RgbImage, SceneError> {
+    let bytes = fs::read(path)?;
+    decode_ppm_p6(&bytes)
+}
+
+/// Writes a binary PPM (`P6`) file to disk.
+pub fn write_ppm_file(path: impl AsRef<Path>, image: &RgbImage) -> Result<(), SceneError> {
+    fs::write(path, encode_ppm_p6(image))?;
+    Ok(())
 }

@@ -5,7 +5,10 @@ use std::fmt;
 
 pub mod image;
 
-pub use image::{BorderMode, GrayImage, Image, ImageF32, RgbImage};
+pub use image::{
+    decode_pgm_p5, decode_ppm_p6, encode_pgm_p5, encode_ppm_p6, read_pgm_file, read_ppm_file,
+    write_pgm_file, write_ppm_file, BorderMode, GrayImage, Image, ImageF32, RgbImage,
+};
 
 /// Errors returned by image, geometry, feature, stereo, and I/O operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
