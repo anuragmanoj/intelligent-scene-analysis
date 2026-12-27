@@ -41,6 +41,20 @@ fn image_dimension_and_length_invariants() {
             height: 2
         })
     );
+    assert_eq!(
+        GrayImage::new(usize::MAX, 1, 0),
+        Err(SceneError::DimensionOverflow {
+            width: usize::MAX,
+            height: 1
+        })
+    );
+    assert_eq!(
+        ImageF32::new((isize::MAX as usize / 4) + 1, 1, 0.0),
+        Err(SceneError::DimensionOverflow {
+            width: (isize::MAX as usize / 4) + 1,
+            height: 1
+        })
+    );
 }
 
 #[test]
@@ -68,19 +82,31 @@ fn border_sampling_clamp_zero_and_extreme_coords() {
 
 #[test]
 fn float_and_rgb_conversions_handle_extremes() {
-    let fimg = ImageF32::from_vec(4, 1, vec![-10.0, 127.6, 300.0, f32::NAN]).unwrap();
+    let fimg = ImageF32::from_vec(
+        6,
+        1,
+        vec![
+            -10.0,
+            127.6,
+            300.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ],
+    )
+    .unwrap();
     let clamped = fimg.to_u8_clamped();
-    assert_eq!(clamped.as_slice(), &[0, 128, 255, 0]);
+    assert_eq!(clamped.as_slice(), &[0, 128, 255, 0, 0, 0]);
 
     let back = clamped.to_f32();
-    assert_eq!(back.as_slice(), &[0.0, 128.0, 255.0, 0.0]);
+    assert_eq!(back.as_slice(), &[0.0, 128.0, 255.0, 0.0, 0.0, 0.0]);
 
     let rgb = RgbImage::from_vec(2, 1, vec![255, 0, 0, 100, 100, 100]).unwrap();
     let gray = rgb.to_gray();
     assert_eq!(gray.get(0, 0), Some(&77));
     assert_eq!(gray.get(1, 0), Some(&100));
 
-    let expanded = RgbImage::from_gray(&gray);
+    let expanded = RgbImage::from_gray(&gray).unwrap();
     assert_eq!(expanded.get_rgb(1, 0), Some([100, 100, 100]));
 }
 
@@ -94,6 +120,13 @@ fn pnm_parser_handles_comments_and_whitespace_pixel_boundary() {
     assert_eq!(decoded.width(), 2);
     assert_eq!(decoded.height(), 2);
     assert_eq!(decoded.as_slice(), &[b' ', b'\n', b'#', 255]);
+
+    // Standalone CR comment terminator must not swallow following header tokens.
+    let cr_pgm = b"P5\r# cr-only comment\r2 1\r255\r\x2a\x7f";
+    let cr_decoded = decode_pgm_p5(cr_pgm).unwrap();
+    assert_eq!(cr_decoded.width(), 2);
+    assert_eq!(cr_decoded.height(), 1);
+    assert_eq!(cr_decoded.as_slice(), &[0x2a, 0x7f]);
 
     // Reject wrong magic, bad maxval, truncated, trailing, and forged OOM dimensions.
     assert!(matches!(

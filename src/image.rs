@@ -1,5 +1,6 @@
 //! Core image buffers, border sampling policies, and PGM/PPM (P5/P6) codecs.
 
+use std::alloc::Layout;
 use std::fs;
 use std::path::Path;
 
@@ -37,13 +38,19 @@ fn checked_len(width: usize, height: usize) -> Result<usize, SceneError> {
         .ok_or(SceneError::DimensionOverflow { width, height })
 }
 
+fn checked_alloc_len<T>(width: usize, height: usize) -> Result<usize, SceneError> {
+    let len = checked_len(width, height)?;
+    Layout::array::<T>(len).map_err(|_| SceneError::DimensionOverflow { width, height })?;
+    Ok(len)
+}
+
 impl<T> Image<T> {
     /// Creates an image filled with `value`.
     pub fn new(width: usize, height: usize, value: T) -> Result<Self, SceneError>
     where
         T: Clone,
     {
-        let len = checked_len(width, height)?;
+        let len = checked_alloc_len::<T>(width, height)?;
         Ok(Self {
             width,
             height,
@@ -190,14 +197,14 @@ impl GrayImage {
 }
 
 impl ImageF32 {
-    /// Clamps floating-point intensities to `[0.0, 255.0]` and rounds to `u8`.
-    /// Non-finite (`NaN`) values map to `0`.
+    /// Clamps finite floating-point intensities to `[0.0, 255.0]` and rounds to `u8`.
+    /// Non-finite values (`NaN`, `±inf`) map to `0`.
     pub fn to_u8_clamped(&self) -> GrayImage {
         let data = self
             .data
             .iter()
             .map(|&v| {
-                if v.is_nan() {
+                if !v.is_finite() {
                     0
                 } else {
                     v.clamp(0.0, 255.0).round() as u8
@@ -287,18 +294,27 @@ impl RgbImage {
     }
 
     /// Expands a grayscale image into an RGB image by replicating each intensity.
-    pub fn from_gray(gray: &GrayImage) -> Self {
-        let mut out = Vec::with_capacity(gray.width * gray.height * 3);
+    pub fn from_gray(gray: &GrayImage) -> Result<Self, SceneError> {
+        let pixels = checked_len(gray.width, gray.height)?;
+        let expected = pixels.checked_mul(3).ok_or(SceneError::DimensionOverflow {
+            width: gray.width,
+            height: gray.height,
+        })?;
+        Layout::array::<u8>(expected).map_err(|_| SceneError::DimensionOverflow {
+            width: gray.width,
+            height: gray.height,
+        })?;
+        let mut out = Vec::with_capacity(expected);
         for &v in gray.as_slice() {
             out.push(v);
             out.push(v);
             out.push(v);
         }
-        Self {
+        Ok(Self {
             width: gray.width,
             height: gray.height,
             data: out,
-        }
+        })
     }
 }
 
@@ -313,7 +329,7 @@ fn skip_ws_and_comments(bytes: &[u8], pos: &mut usize) {
             *pos += 1;
         } else if b == b'#' {
             *pos += 1;
-            while *pos < bytes.len() && bytes[*pos] != b'\n' {
+            while *pos < bytes.len() && bytes[*pos] != b'\n' && bytes[*pos] != b'\r' {
                 *pos += 1;
             }
         } else {
