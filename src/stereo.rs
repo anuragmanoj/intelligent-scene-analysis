@@ -245,28 +245,71 @@ pub(crate) fn aggregate_sad_winners(
     })
 }
 
-/// Computes a `DisparityMap` via sliding-window `O(W * H * D_max)` SAD block matching.
+/// Fits a 3-point sub-pixel parabola around integer disparity `d` with neighbor costs
+/// `(c_left, c_mid, c_right)` and returns the refined disparity `d*`.
+#[inline]
+fn refine_subpixel_parabola(d: u16, c_left: u32, c_mid: u32, c_right: u32) -> f64 {
+    let base = f64::from(d);
+    if c_left == u32::MAX || c_right == u32::MAX {
+        return base;
+    }
+    let cm = f64::from(c_left);
+    let c0 = f64::from(c_mid);
+    let cp = f64::from(c_right);
+    let denom = 2.0 * (cp - 2.0 * c0 + cm);
+    if denom > 1.0e-9 {
+        let delta = ((cm - cp) / denom).clamp(-0.5, 0.5);
+        base + delta
+    } else {
+        base
+    }
+}
+
+/// Computes a fixed-point (`1/16` px) `DisparityMap` via sliding-window `O(W * H * D_max)` SAD
+/// block matching, 3-point sub-pixel parabola refinement, and optional left-right consistency check.
 pub fn stereo_sad_disparity(
     left: &GrayImage,
     right: &GrayImage,
     config: StereoConfig,
 ) -> Result<DisparityMap, SceneError> {
     let winners = aggregate_sad_winners(left, right, config)?;
-    let _ = (
-        &winners.best_c,
-        &winners.best_left_c,
-        &winners.best_right_c,
-        &winners.right_best_d,
-        winners.d_max,
-    );
-    let data: Vec<u16> = winners
-        .best_d
-        .iter()
-        .map(|&d| d.saturating_mul(DISPARITY_SCALE as u16))
-        .collect();
-    Ok(DisparityMap(Image::from_vec(
-        winners.width,
-        winners.height,
-        data,
-    )?))
+    let w = winners.width;
+    let h = winners.height;
+    let d_max = winners.d_max;
+    let scale = f64::from(DISPARITY_SCALE);
+    let mut data = vec![0u16; w * h];
+
+    for y in 0..h {
+        let row_off = y * w;
+        for x in 0..w {
+            let idx = row_off + x;
+            let ld = winners.best_d[idx];
+            if ld == 0 {
+                continue;
+            }
+            if let Some(tol) = config.lr_consistency_px {
+                let rx = x - usize::from(ld);
+                let rd = winners.right_best_d[row_off + rx];
+                if f32::from(ld.abs_diff(rd)) > tol {
+                    continue;
+                }
+            }
+            let d_star = if usize::from(ld) + 1 < d_max {
+                refine_subpixel_parabola(
+                    ld,
+                    winners.best_left_c[idx],
+                    winners.best_c[idx],
+                    winners.best_right_c[idx],
+                )
+            } else {
+                f64::from(ld)
+            };
+            if d_star.is_finite() && d_star > 0.0 {
+                let fixed = (d_star * scale).round().clamp(1.0, f64::from(u16::MAX));
+                data[idx] = fixed as u16;
+            }
+        }
+    }
+
+    Ok(DisparityMap(Image::from_vec(w, h, data)?))
 }
