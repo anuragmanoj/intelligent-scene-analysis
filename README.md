@@ -29,9 +29,9 @@ Verified via `cargo fmt --check && cargo clippy --all-targets -- -D warnings && 
 
 | Metric | Measured | Target |
 | --- | --- | --- |
-| Clean `cargo build --release` | `1.377 s` (0 external crates, 0 `unsafe`) | `< 3.0 s` |
-| Canny step-edge localization | `0 px` max error (V: 116 rows, H: 116 cols) | `<= 1 px` |
+| Clean `cargo build --release` | `1.764 s` (0 external crates, 0 `unsafe`) | `< 3.0 s` |
+| Canny step-edge localization | `0 px` max error (V: 116 rows, H: 116 cols, 0 multi-edge scanlines) | `<= 1 px` |
 | RANSAC homography (30% outliers) | `0.0296 px` true-inlier RMSE (`0.1433 px` noisy, `70/70` inliers, 0 false outliers) | `< 0.5 px` |
 | Stereo sub-pixel disparity (`10.25 px`) | `0.0848 px` MAE (`100.0%` valid interior) | `< 0.25 px` |
 | 2-pass Union-Find CCL (`640x480`) | Exact match on all `80` components (count, ID, area, bbox, centroid) | Exact parity |
-| `640x480` end-to-end subprocess speedup | **`54.86x`** (`46.29 ms` Rust subprocess vs `2539.63 ms` pure Python; `59.35x` compute-only) | `>= 10.0x` |
+| `640x480` end-to-end subprocess speedup | **`51.89x`** (`49.77 ms` Rust subprocess vs `2582.80 ms` pure Python; `56.00x` compute-only) | `>= 10.0x` |

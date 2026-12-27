@@ -38,6 +38,8 @@ class SplitMix64:
 
 
 def encode_pgm_p5(w: int, h: int, data: bytes | bytearray) -> bytes:
+    if w <= 0 or h <= 0:
+        raise ValueError(f"PGM dimensions must be positive, got {w}x{h}")
     if len(data) != w * h:
         raise ValueError(f"PGM buffer mismatch: expected {w * h}, got {len(data)}")
     return f"P5\n{w} {h}\n255\n".encode("ascii") + bytes(data)
@@ -73,6 +75,8 @@ def decode_pgm_p5(raw: bytes) -> tuple[int, int, bytes]:
         raise ValueError(f"expected P5 magic, got {magic!r}")
     w = int(next_tok())
     h = int(next_tok())
+    if w <= 0 or h <= 0:
+        raise ValueError(f"PGM dimensions must be positive, got {w}x{h}")
     maxval = int(next_tok())
     if maxval != 255:
         raise ValueError(f"expected maxval 255, got {maxval}")
@@ -122,6 +126,8 @@ def generate_stereo_pair(w: int, h: int, shift_px: float) -> tuple[bytearray, by
 
 
 def generate_ccl_mask(w: int, h: int) -> bytearray:
+    if w < 584 or h < 420:
+        raise ValueError(f"generate_ccl_mask requires at least 584x420, got {w}x{h}")
     mask = bytearray(w * h)
     # Deterministic mix of solid blocks, U-shapes, diagonal 8-connected chains, and rings.
     for by in range(4):
@@ -266,16 +272,22 @@ def py_canny_edges(w: int, h: int, img: bytes | bytearray, sigma: float, low: fl
     kern = [v / ksum for v in raw_k]
 
     # Separable Gaussian blur (horizontal + vertical)
+    if w <= 0 or h <= 0:
+        return 0
     horiz = [0.0] * (w * h)
     for y in range(h):
         row = y * w
-        for x in range(radius, w - radius):
-            acc = 0.0
-            base = row + x - radius
-            for ki, kv in enumerate(kern):
-                acc += kv * img[base + ki]
-            horiz[row + x] = acc
-        for x in list(range(0, radius)) + list(range(w - radius, w)):
+        if w > 2 * radius:
+            for x in range(radius, w - radius):
+                acc = 0.0
+                base = row + x - radius
+                for ki, kv in enumerate(kern):
+                    acc += kv * img[base + ki]
+                horiz[row + x] = acc
+            border_xs = list(range(0, radius)) + list(range(w - radius, w))
+        else:
+            border_xs = list(range(w))
+        for x in border_xs:
             acc = 0.0
             for ki, kv in enumerate(kern):
                 sx = x + ki - radius
@@ -461,6 +473,8 @@ def py_fast9_brief_match(
 def py_stereo_sad(
     w: int, h: int, left: bytes | bytearray, right: bytes | bytearray, max_disp: int = 16, radius: int = 3
 ) -> int:
+    if w <= 0 or h <= 0:
+        return 0
     win = 2 * radius + 1
     n = w * h
     best_d = [0] * n
@@ -575,10 +589,14 @@ def verify_canny(tmp: Path) -> dict:
 
     v_max_err = 0
     v_rows_hit = 0
+    v_multi_edge_rows = 0
     for y in range(6, h - 6):
         xs = [x for x in range(w) if ve[y * w + x] == 255]
-        if xs:
+        if len(xs) == 1:
             v_rows_hit += 1
+            v_max_err = max(v_max_err, abs(xs[0] - 64))
+        elif len(xs) > 1:
+            v_multi_edge_rows += 1
             for x in xs:
                 v_max_err = max(v_max_err, abs(x - 64))
 
@@ -598,18 +616,29 @@ def verify_canny(tmp: Path) -> dict:
 
     h_max_err = 0
     h_cols_hit = 0
+    h_multi_edge_cols = 0
     for x in range(6, w - 6):
         ys = [y for y in range(h) if he[y * w + x] == 255]
-        if ys:
+        if len(ys) == 1:
             h_cols_hit += 1
+            h_max_err = max(h_max_err, abs(ys[0] - 64))
+        elif len(ys) > 1:
+            h_multi_edge_cols += 1
             for y in ys:
                 h_max_err = max(h_max_err, abs(y - 64))
 
     max_err = max(v_max_err, h_max_err)
-    passed = v_rows_hit >= 110 and h_cols_hit >= 110 and max_err <= 1
+    passed = (
+        v_rows_hit >= 110
+        and h_cols_hit >= 110
+        and v_multi_edge_rows == 0
+        and h_multi_edge_cols == 0
+        and max_err <= 1
+    )
     return {
         "vertical_rows_detected": v_rows_hit,
         "horizontal_cols_detected": h_cols_hit,
+        "multi_edge_scanlines": v_multi_edge_rows + h_multi_edge_cols,
         "max_localization_error_px": max_err,
         "target_max_px": 1,
         "passed": passed,
@@ -669,6 +698,9 @@ def verify_ransac(tmp: Path) -> dict:
         sq_sum += (pu - tu) ** 2 + (pv - tv) ** 2
     true_rmse = math.sqrt(sq_sum / n_inliers)
 
+    mask_consistent = len(inlier_mask) == total and sum(bool(v) for v in inlier_mask) == res["inlier_count"]
+    true_inliers_marked = sum(1 for v in inlier_mask[:n_inliers] if v)
+
     false_outlier_inliers = 0
     for i in range(n_inliers, total):
         tu, tv = proj(h_true, src_pts[i][0], src_pts[i][1])
@@ -676,7 +708,9 @@ def verify_ransac(tmp: Path) -> dict:
             false_outlier_inliers += 1
 
     passed = (
-        res["inlier_count"] >= 68
+        mask_consistent
+        and true_inliers_marked >= 68
+        and res["inlier_count"] >= 68
         and false_outlier_inliers == 0
         and res["rmse_px"] < 0.5
         and true_rmse < 0.5
@@ -685,10 +719,36 @@ def verify_ransac(tmp: Path) -> dict:
         "total_points": total,
         "outlier_ratio": 0.30,
         "inlier_count": res["inlier_count"],
+        "true_inliers_marked": true_inliers_marked,
+        "mask_consistent": mask_consistent,
         "false_outlier_inliers": false_outlier_inliers,
         "reported_rmse_px": round(res["rmse_px"], 6),
         "true_inlier_rmse_px": round(true_rmse, 6),
         "target_max_rmse_px": 0.5,
+        "passed": passed,
+    }
+
+
+def evaluate_stereo_raw(w: int, h: int, raw_vals: tuple[int, ...], true_disp: float) -> dict:
+    total = 0
+    valid = 0
+    err_sum = 0.0
+    for y in range(4, h - 4):
+        row = y * w
+        for x in range(28, w - 4):
+            total += 1
+            rv = raw_vals[row + x]
+            if rv > 0:
+                valid += 1
+                err_sum += abs((rv / 16.0) - true_disp)
+    valid_ratio = valid / total if total else 0.0
+    mae = round(err_sum / valid, 6) if valid > 0 else None
+    passed = valid_ratio >= 0.95 and mae is not None and mae < 0.25
+    return {
+        "true_disparity_px": true_disp,
+        "valid_interior_ratio": round(valid_ratio, 4),
+        "mae_px": mae,
+        "target_max_mae_px": 0.25,
         "passed": passed,
     }
 
@@ -721,28 +781,7 @@ def verify_stereo(tmp: Path) -> dict:
     if len(raw_bytes) != w * h * 2:
         raise ValueError(f"expected {w * h * 2} disparity bytes, got {len(raw_bytes)}")
     raw_vals = struct.unpack(f"<{w * h}H", raw_bytes)
-
-    total = 0
-    valid = 0
-    err_sum = 0.0
-    for y in range(4, h - 4):
-        row = y * w
-        for x in range(28, w - 4):
-            total += 1
-            rv = raw_vals[row + x]
-            if rv > 0:
-                valid += 1
-                err_sum += abs((rv / 16.0) - true_disp)
-    valid_ratio = valid / total if total else 0.0
-    mae = err_sum / valid if valid else float("inf")
-    passed = valid_ratio >= 0.95 and mae < 0.25
-    return {
-        "true_disparity_px": true_disp,
-        "valid_interior_ratio": round(valid_ratio, 4),
-        "mae_px": round(mae, 6),
-        "target_max_mae_px": 0.25,
-        "passed": passed,
-    }
+    return evaluate_stereo_raw(w, h, raw_vals, true_disp)
 
 
 def verify_ccl_and_benchmark_640x480(tmp: Path, runs: int) -> tuple[dict, dict]:
@@ -802,8 +841,13 @@ def verify_ccl_and_benchmark_640x480(tmp: Path, runs: int) -> tuple[dict, dict]:
     py_total_ms = py_edges_ms + py_features_ms + py_stereo_ms + py_ccl_ms
 
     # 3. Rust release binary subprocess on identical 640x480 PGM files
-    wall_samples = []
-    internal_samples = []
+    wall_samples: list[float] = []
+    internal_samples: list[float] = []
+    edges_samples: list[float] = []
+    features_samples: list[float] = []
+    stereo_samples: list[float] = []
+    ccl_samples: list[float] = []
+    outputs_valid = True
     last_payload: dict = {}
     for _ in range(runs):
         payload, wall_ms = run_rust([
@@ -827,12 +871,33 @@ def verify_ccl_and_benchmark_640x480(tmp: Path, runs: int) -> tuple[dict, dict]:
             "--seed",
             "42",
         ])
+        # Verify every benchmark run produced genuine pipeline outputs matching baseline tolerances.
+        edge_diff_ratio = abs(payload["edge_pixels"] - py_edge_px) / max(1, py_edge_px)
+        run_ok = (
+            payload["width"] == w
+            and payload["height"] == h
+            and payload["edge_pixels"] > 0
+            and edge_diff_ratio <= 0.02
+            and payload["matches"] > 0
+            and payload["inliers"] > 0
+            and payload["valid_disparities"] == py_valid_disp
+            and payload["component_count"] == len(py_comps)
+        )
+        outputs_valid = outputs_valid and run_ok
         wall_samples.append(wall_ms)
         internal_samples.append(payload["total_ms"])
+        edges_samples.append(payload["edges_ms"])
+        features_samples.append(payload["features_ms"])
+        stereo_samples.append(payload["stereo_ms"])
+        ccl_samples.append(payload["ccl_ms"])
         last_payload = payload
 
     rust_wall_med = statistics.median(wall_samples)
     rust_internal_med = statistics.median(internal_samples)
+    rust_edges_med = statistics.median(edges_samples)
+    rust_features_med = statistics.median(features_samples)
+    rust_stereo_med = statistics.median(stereo_samples)
+    rust_ccl_med = statistics.median(ccl_samples)
     e2e_speedup = py_total_ms / rust_wall_med
     compute_speedup = py_total_ms / rust_internal_med
 
@@ -847,19 +912,21 @@ def verify_ccl_and_benchmark_640x480(tmp: Path, runs: int) -> tuple[dict, dict]:
         "python_edge_pixels": py_edge_px,
         "python_matches": py_matches,
         "python_valid_disparities": py_valid_disp,
-        "rust_edges_ms": last_payload["edges_ms"],
-        "rust_features_ms": last_payload["features_ms"],
-        "rust_stereo_ms": last_payload["stereo_ms"],
-        "rust_ccl_ms": last_payload["ccl_ms"],
+        "rust_edges_median_ms": round(rust_edges_med, 2),
+        "rust_features_median_ms": round(rust_features_med, 2),
+        "rust_stereo_median_ms": round(rust_stereo_med, 2),
+        "rust_ccl_median_ms": round(rust_ccl_med, 2),
         "rust_internal_median_ms": round(rust_internal_med, 2),
         "rust_subprocess_median_ms": round(rust_wall_med, 2),
         "rust_edge_pixels": last_payload["edge_pixels"],
         "rust_matches": last_payload["matches"],
+        "rust_inliers": last_payload["inliers"],
         "rust_valid_disparities": last_payload["valid_disparities"],
+        "outputs_validated": outputs_valid,
         "end_to_end_speedup": round(e2e_speedup, 2),
         "compute_speedup": round(compute_speedup, 2),
         "target_min_speedup": 10.0,
-        "passed": e2e_speedup >= 10.0,
+        "passed": outputs_valid and e2e_speedup >= 10.0,
     }
     return ccl_check, perf
 
@@ -870,6 +937,12 @@ def format_markdown(report: dict) -> str:
     ransac = report["correctness"]["ransac"]
     stereo = report["correctness"]["stereo"]
     ccl = report["correctness"]["ccl"]
+    stereo_mae_str = f"{stereo['mae_px']:.4f} px" if stereo["mae_px"] is not None else "N/A"
+    ccl_parity_str = (
+        f"Exact match on all `{ccl['component_count']}` components (count, area, bbox, centroid)"
+        if ccl["exact_count_area_bbox_centroid_match"]
+        else f"Mismatch (Rust: `{ccl['component_count']}`, Python: `{ccl['python_count']}`)"
+    )
     return "\n".join([
         "# Measured Verification & Benchmark Results (`640x480`)",
         "",
@@ -877,19 +950,19 @@ def format_markdown(report: dict) -> str:
         "",
         "| Check | Measured | Target | Status |",
         "| --- | --- | --- | --- |",
-        f"| Canny step-edge localization | `<= {canny['max_localization_error_px']} px` (V:{canny['vertical_rows_detected']}, H:{canny['horizontal_cols_detected']}) | `<= 1 px` | {'PASS' if canny['passed'] else 'FAIL'} |",
-        f"| RANSAC homography (30% outliers) | `RMSE = {ransac['true_inlier_rmse_px']:.4f} px` ({ransac['inlier_count']}/70 inliers, 0 false outliers) | `< 0.5 px` | {'PASS' if ransac['passed'] else 'FAIL'} |",
-        f"| Stereo sub-pixel disparity (`10.25 px`) | `MAE = {stereo['mae_px']:.4f} px` ({stereo['valid_interior_ratio']*100:.1f}% valid) | `< 0.25 px` | {'PASS' if stereo['passed'] else 'FAIL'} |",
-        f"| 2-pass Union-Find CCL parity (`640x480`) | Exact match on all `{ccl['component_count']}` components (count, area, bbox, centroid) | Exact parity | {'PASS' if ccl['passed'] else 'FAIL'} |",
+        f"| Canny step-edge localization | `<= {canny['max_localization_error_px']} px` (V:{canny['vertical_rows_detected']}, H:{canny['horizontal_cols_detected']}, multi:{canny['multi_edge_scanlines']}) | `<= 1 px` (1 px NMS) | {'PASS' if canny['passed'] else 'FAIL'} |",
+        f"| RANSAC homography (30% outliers) | `RMSE = {ransac['true_inlier_rmse_px']:.4f} px` ({ransac['inlier_count']}/70 inliers, {ransac['false_outlier_inliers']} false outliers) | `< 0.5 px` | {'PASS' if ransac['passed'] else 'FAIL'} |",
+        f"| Stereo sub-pixel disparity (`10.25 px`) | `MAE = {stereo_mae_str}` ({stereo['valid_interior_ratio']*100:.1f}% valid) | `< 0.25 px` | {'PASS' if stereo['passed'] else 'FAIL'} |",
+        f"| 2-pass Union-Find CCL parity (`640x480`) | {ccl_parity_str} | Exact parity | {'PASS' if ccl['passed'] else 'FAIL'} |",
         "",
         "## `640x480` Pipeline Performance (Pure-Python stdlib vs Rust `--release`)",
         "",
-        "| Stage | Pure Python (ms) | Rust Internal (ms) |",
+        "| Stage | Pure Python (ms) | Rust Median (ms) |",
         "| --- | ---: | ---: |",
-        f"| Gaussian + Sobel + Canny | {perf['python_edges_ms']:.2f} | {perf['rust_edges_ms']:.2f} |",
-        f"| FAST-9 + BRIEF-256 + Match (+ RANSAC in Rust) | {perf['python_features_ms']:.2f} | {perf['rust_features_ms']:.2f} |",
-        f"| Stereo SAD (`D=16, r=3`) + Depth | {perf['python_stereo_ms']:.2f} | {perf['rust_stereo_ms']:.2f} |",
-        f"| 2-Pass Union-Find CCL | {perf['python_ccl_ms']:.2f} | {perf['rust_ccl_ms']:.2f} |",
+        f"| Gaussian + Sobel + Canny | {perf['python_edges_ms']:.2f} | {perf['rust_edges_median_ms']:.2f} |",
+        f"| FAST-9 + BRIEF-256 + Match (+ RANSAC in Rust) | {perf['python_features_ms']:.2f} | {perf['rust_features_median_ms']:.2f} |",
+        f"| Stereo SAD (`D=16, r=3`) + Depth | {perf['python_stereo_ms']:.2f} | {perf['rust_stereo_median_ms']:.2f} |",
+        f"| 2-Pass Union-Find CCL | {perf['python_ccl_ms']:.2f} | {perf['rust_ccl_median_ms']:.2f} |",
         f"| **Total Pipeline (Compute)** | **{perf['python_total_ms']:.2f}** | **{perf['rust_internal_median_ms']:.2f}** |",
         f"| **Rust End-to-End Subprocess (incl. spawn + PGM I/O)** | — | **{perf['rust_subprocess_median_ms']:.2f}** |",
         "",
@@ -932,12 +1005,13 @@ def main() -> int:
         "benchmark_640x480": perf,
     }
 
+    serialized = json.dumps(report, indent=2, allow_nan=False)
     if args.write_results:
         RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-        (RESULTS_DIR / "latest.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        (RESULTS_DIR / "latest.json").write_text(serialized + "\n", encoding="utf-8")
         (RESULTS_DIR / "latest.md").write_text(format_markdown(report), encoding="utf-8")
 
-    print(json.dumps(report, indent=2))
+    print(serialized)
     if args.verify and not all_passed:
         print("CONTRACT VERIFICATION FAILED", file=sys.stderr)
         return 1
