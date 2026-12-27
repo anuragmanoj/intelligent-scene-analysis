@@ -67,6 +67,7 @@ pub(crate) fn nms_3x3_keypoints(
     h: usize,
     margin: usize,
     threshold: f32,
+    strict_positive: bool,
     max_keypoints: usize,
 ) -> Vec<Keypoint> {
     if w <= 2 * margin || h <= 2 * margin {
@@ -77,7 +78,7 @@ pub(crate) fn nms_3x3_keypoints(
         let row = y * w;
         for x in margin..(w - margin) {
             let r = scores[row + x];
-            if r <= 0.0 || r < threshold {
+            if r < threshold || (strict_positive && r <= 0.0) {
                 continue;
             }
             let mut is_max = true;
@@ -192,6 +193,7 @@ pub fn harris_corners(
         h,
         1,
         config.threshold,
+        true,
         config.max_keypoints,
     ))
 }
@@ -244,7 +246,8 @@ pub fn fast9_corners(image: &GrayImage, config: FastConfig) -> Vec<Keypoint> {
 
     let src = image.as_slice();
     let t = i16::from(config.threshold);
-    let mut scores = vec![0.0f32; w * h];
+    // Sentinel `-1.0` marks non-corners so contrast-1 corners (`response == 0.0`) survive NMS.
+    let mut scores = vec![-1.0f32; w * h];
 
     let mut offsets = [0isize; 16];
     let wi = w as isize;
@@ -302,8 +305,8 @@ pub fn fast9_corners(image: &GrayImage, config: FastConfig) -> Vec<Keypoint> {
                 continue;
             }
 
-            // Exact FAST-9 score: max threshold over all 9-pixel contiguous arcs.
-            let mut best_score = 0i16;
+            // Exact FAST-9 score: max integer threshold `t'` still satisfying strict `|d| > t'`.
+            let mut best_contrast = 0i16;
             for start in 0..16 {
                 let mut min_bright = i16::MAX;
                 let mut min_dark = i16::MAX;
@@ -316,15 +319,15 @@ pub fn fast9_corners(image: &GrayImage, config: FastConfig) -> Vec<Keypoint> {
                         min_dark = -d;
                     }
                 }
-                best_score = best_score.max(min_bright).max(min_dark);
+                best_contrast = best_contrast.max(min_bright).max(min_dark);
             }
-            if best_score > t {
-                scores[idx] = f32::from(best_score);
+            if best_contrast > t {
+                scores[idx] = f32::from(best_contrast - 1);
             }
         }
     }
 
-    nms_3x3_keypoints(&scores, w, h, 3, 0.0, config.max_keypoints)
+    nms_3x3_keypoints(&scores, w, h, 3, 0.0, false, config.max_keypoints)
 }
 
 /// Half-width of the 31x31 BRIEF sampling patch (`2 * 15 + 1 = 31`).

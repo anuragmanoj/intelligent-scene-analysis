@@ -124,6 +124,51 @@ fn fast9_detects_corners_and_handles_small_images() {
 
     let tiny = GrayImage::new(6, 6, 128).unwrap();
     assert!(fast9_corners(&tiny, FastConfig::default()).is_empty());
+
+    // Exact threshold boundary tests for contrasts 1 and 21 (strict `|d| > t`).
+    for contrast in [1u8, 21u8] {
+        let mut cimg = GrayImage::new(11, 11, 100).unwrap();
+        // Set 9 contiguous top-right Bresenham circle pixels around center (5, 5) to 100 + contrast.
+        let arc = [
+            (5, 2),
+            (6, 2),
+            (7, 3),
+            (8, 4),
+            (8, 5),
+            (8, 6),
+            (7, 7),
+            (6, 8),
+            (5, 8),
+        ];
+        for (ax, ay) in arc {
+            cimg.set(ax, ay, 100 + contrast).unwrap();
+        }
+        let pass_t = contrast - 1;
+        let detected = fast9_corners(
+            &cimg,
+            FastConfig {
+                threshold: pass_t,
+                max_keypoints: 10,
+            },
+        );
+        let center = detected
+            .iter()
+            .find(|kp| kp.x == 5.0 && kp.y == 5.0)
+            .expect("center pixel must be detected at threshold contrast-1");
+        assert_eq!(center.response, f32::from(pass_t));
+
+        let rejected = fast9_corners(
+            &cimg,
+            FastConfig {
+                threshold: contrast,
+                max_keypoints: 10,
+            },
+        );
+        assert!(
+            !rejected.iter().any(|kp| kp.x == 5.0 && kp.y == 5.0),
+            "center pixel must fail at threshold == contrast ({contrast})"
+        );
+    }
 }
 
 #[test]
