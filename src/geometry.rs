@@ -22,15 +22,32 @@ impl Homography {
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
+        let max_abs = self.max_abs_coeff()?;
+        let s = 1.0 / max_abs;
         let h = &self.0;
-        let w = h[6] * x + h[7] * y + h[8];
+        let w = (h[6] * s) * x + (h[7] * s) * y + (h[8] * s);
         if !w.is_finite() || w.abs() < MIN_SCALE {
             return None;
         }
-        let u = (h[0] * x + h[1] * y + h[2]) / w;
-        let v = (h[3] * x + h[4] * y + h[5]) / w;
+        let u = ((h[0] * s) * x + (h[1] * s) * y + (h[2] * s)) / w;
+        let v = ((h[3] * s) * x + (h[4] * s) * y + (h[5] * s)) / w;
         if u.is_finite() && v.is_finite() {
             Some((u, v))
+        } else {
+            None
+        }
+    }
+
+    fn max_abs_coeff(&self) -> Option<f64> {
+        let mut max_abs = 0.0f64;
+        for &v in &self.0 {
+            if !v.is_finite() {
+                return None;
+            }
+            max_abs = max_abs.max(v.abs());
+        }
+        if max_abs > 0.0 && max_abs.is_finite() {
+            Some(max_abs)
         } else {
             None
         }
@@ -43,23 +60,29 @@ impl Homography {
             + h[2] * (h[3] * h[7] - h[4] * h[6])
     }
 
-    /// Computes `H^-1`, returning `None` if `H` is singular or non-finite.
+    /// Computes `H^-1` in a scale-invariant manner, returning `None` if `H` is singular or non-finite.
     pub fn invert(&self) -> Option<Self> {
-        let d = self.det();
+        let max_abs = self.max_abs_coeff()?;
+        let mut scaled = [0.0f64; 9];
+        for (dst, &src) in scaled.iter_mut().zip(self.0.iter()) {
+            *dst = src / max_abs;
+        }
+        let h = &scaled;
+        let d = h[0] * (h[4] * h[8] - h[5] * h[7]) - h[1] * (h[3] * h[8] - h[5] * h[6])
+            + h[2] * (h[3] * h[7] - h[4] * h[6]);
         if !d.is_finite() || d.abs() < MIN_SCALE {
             return None;
         }
-        let h = &self.0;
         let inv = [
-            (h[4] * h[8] - h[5] * h[7]) / d,
-            (h[2] * h[7] - h[1] * h[8]) / d,
-            (h[1] * h[5] - h[2] * h[4]) / d,
-            (h[5] * h[6] - h[3] * h[8]) / d,
-            (h[0] * h[8] - h[2] * h[6]) / d,
-            (h[2] * h[3] - h[0] * h[5]) / d,
-            (h[3] * h[7] - h[4] * h[6]) / d,
-            (h[1] * h[6] - h[0] * h[7]) / d,
-            (h[0] * h[4] - h[1] * h[3]) / d,
+            (h[4] * h[8] - h[5] * h[7]) / d / max_abs,
+            (h[2] * h[7] - h[1] * h[8]) / d / max_abs,
+            (h[1] * h[5] - h[2] * h[4]) / d / max_abs,
+            (h[5] * h[6] - h[3] * h[8]) / d / max_abs,
+            (h[0] * h[8] - h[2] * h[6]) / d / max_abs,
+            (h[2] * h[3] - h[0] * h[5]) / d / max_abs,
+            (h[3] * h[7] - h[4] * h[6]) / d / max_abs,
+            (h[1] * h[6] - h[0] * h[7]) / d / max_abs,
+            (h[0] * h[4] - h[1] * h[3]) / d / max_abs,
         ];
         if inv.iter().all(|v| v.is_finite()) {
             Some(Self(inv))
@@ -111,27 +134,43 @@ pub fn normalize_points(
     if points.is_empty() {
         return Err(SceneError::DegenerateGeometry("empty point set"));
     }
-    let mut mx = 0.0f64;
-    let mut my = 0.0f64;
+    let mut coord_scale = 0.0f64;
     for &[x, y] in points {
         if !x.is_finite() || !y.is_finite() {
             return Err(SceneError::InvalidParameter(
                 "point coordinates must be finite",
             ));
         }
-        mx += x;
-        my += y;
+        coord_scale = coord_scale.max(x.abs()).max(y.abs());
     }
-    let n = points.len() as f64;
-    mx /= n;
-    my /= n;
+    if coord_scale < MIN_SCALE {
+        return Err(SceneError::DegenerateGeometry(
+            "points are coincident or degenerate",
+        ));
+    }
 
-    let mut mean_dist = 0.0f64;
+    let n = points.len() as f64;
+    let mut mx_s = 0.0f64;
+    let mut my_s = 0.0f64;
     for &[x, y] in points {
-        mean_dist += (x - mx).hypot(y - my);
+        mx_s += (x / coord_scale) / n;
+        my_s += (y / coord_scale) / n;
     }
-    mean_dist /= n;
-    if !mean_dist.is_finite() || mean_dist < MIN_SCALE {
+    let mx = mx_s * coord_scale;
+    let my = my_s * coord_scale;
+
+    let mut mean_dist_s = 0.0f64;
+    for &[x, y] in points {
+        let dx_s = x / coord_scale - mx_s;
+        let dy_s = y / coord_scale - my_s;
+        mean_dist_s += dx_s.hypot(dy_s) / n;
+    }
+    let mean_dist = mean_dist_s * coord_scale;
+    if !mean_dist_s.is_finite()
+        || !mean_dist.is_finite()
+        || mean_dist_s < MIN_SCALE
+        || mean_dist < MIN_SCALE
+    {
         return Err(SceneError::DegenerateGeometry(
             "points are coincident or degenerate",
         ));
@@ -139,11 +178,25 @@ pub fn normalize_points(
 
     let s = SQRT_2 / mean_dist;
     let inv_s = mean_dist / SQRT_2;
-    let t = Homography([s, 0.0, -s * mx, 0.0, s, -s * my, 0.0, 0.0, 1.0]);
+    let s_scaled = SQRT_2 / mean_dist_s;
+    let tx = -s_scaled * mx_s;
+    let ty = -s_scaled * my_s;
+    if !s.is_finite() || !inv_s.is_finite() || !tx.is_finite() || !ty.is_finite() {
+        return Err(SceneError::DegenerateGeometry(
+            "point scale exceeds representable normalization range",
+        ));
+    }
+
+    let t = Homography([s, 0.0, tx, 0.0, s, ty, 0.0, 0.0, 1.0]);
     let t_inv = Homography([inv_s, 0.0, mx, 0.0, inv_s, my, 0.0, 0.0, 1.0]);
     let norm = points
         .iter()
-        .map(|&[x, y]| [s * (x - mx), s * (y - my)])
+        .map(|&[x, y]| {
+            [
+                s_scaled * (x / coord_scale - mx_s),
+                s_scaled * (y / coord_scale - my_s),
+            ]
+        })
         .collect();
     Ok((norm, t, t_inv))
 }
@@ -297,9 +350,9 @@ pub fn estimate_homography_dlt(
     for entry in &mut h.0 {
         *entry /= norm_scale;
     }
-    if !h.0.iter().all(|v| v.is_finite()) || h.det().abs() < MIN_DET {
+    if !h.0.iter().all(|v| v.is_finite()) || h.invert().is_none() {
         return Err(SceneError::DegenerateGeometry(
-            "near-singular homography (|det(H)| < 1e-9)",
+            "singular or non-invertible homography after denormalization",
         ));
     }
 
@@ -333,7 +386,9 @@ impl Default for RansacConfig {
 /// Output of RANSAC homography estimation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RansacResult {
-    /// Refined homography fitted across all accepted inliers.
+    /// Best homography; conditionally refitted over all accepted inliers when refinement preserves
+    /// invertibility without reducing inlier support or worsening error, otherwise the best 4-point
+    /// hypothesis is returned.
     pub homography: Homography,
     /// Boolean mask aligned with input correspondences (`true` = inlier).
     pub inliers: Vec<bool>,
@@ -387,8 +442,8 @@ fn compute_forward_rmse(
     dst: &[[f64; 2]],
     mask: &[bool],
 ) -> Result<f64, SceneError> {
-    let mut sq_sum = 0.0f64;
-    let mut count = 0usize;
+    let mut residuals = Vec::new();
+    let mut max_r = 0.0f64;
     for ((&s, &d), &is_inlier) in src.iter().zip(dst.iter()).zip(mask.iter()) {
         if !is_inlier {
             continue;
@@ -396,15 +451,35 @@ fn compute_forward_rmse(
         let (fx, fy) = h.project(s[0], s[1]).ok_or(SceneError::DegenerateGeometry(
             "inlier projected to infinity during RMSE calculation",
         ))?;
-        let dx = fx - d[0];
-        let dy = fy - d[1];
-        sq_sum += dx * dx + dy * dy;
-        count += 1;
+        let r = (fx - d[0]).hypot(fy - d[1]);
+        if !r.is_finite() {
+            return Err(SceneError::DegenerateGeometry(
+                "non-finite reprojection residual",
+            ));
+        }
+        max_r = max_r.max(r);
+        residuals.push(r);
     }
-    if count == 0 {
+    if residuals.is_empty() {
         return Err(SceneError::DegenerateGeometry("no inliers for RMSE"));
     }
-    Ok((sq_sum / count as f64).sqrt())
+    if max_r == 0.0 {
+        return Ok(0.0);
+    }
+    let scaled_sq_sum: f64 = residuals
+        .iter()
+        .map(|&r| {
+            let sr = r / max_r;
+            sr * sr
+        })
+        .sum();
+    let rmse = max_r * (scaled_sq_sum / residuals.len() as f64).sqrt();
+    if !rmse.is_finite() {
+        return Err(SceneError::DegenerateGeometry(
+            "non-finite reprojection RMSE",
+        ));
+    }
+    Ok(rmse)
 }
 
 /// Estimates a robust homography using 4-point Normalized DLT inside a deterministic RANSAC loop.
@@ -422,9 +497,13 @@ pub fn estimate_homography_ransac(
     if config.iterations == 0 {
         return Err(SceneError::InvalidParameter("iterations must be >= 1"));
     }
-    if !config.inlier_threshold_px.is_finite() || config.inlier_threshold_px <= 0.0 {
+    let thresh_sq = config.inlier_threshold_px * config.inlier_threshold_px;
+    if !config.inlier_threshold_px.is_finite()
+        || config.inlier_threshold_px <= 0.0
+        || !thresh_sq.is_finite()
+    {
         return Err(SceneError::InvalidParameter(
-            "inlier_threshold_px must be finite and > 0.0",
+            "inlier_threshold_px must be finite, > 0.0, and square without overflow",
         ));
     }
     if config.min_inliers < 4 {
@@ -445,7 +524,6 @@ pub fn estimate_homography_ransac(
     }
 
     let n = src.len();
-    let thresh_sq = config.inlier_threshold_px * config.inlier_threshold_px;
     let mut rng = SplitMix64::new(config.seed);
 
     let mut best_h: Option<Homography> = None;

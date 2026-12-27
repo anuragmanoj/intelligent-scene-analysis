@@ -1,6 +1,6 @@
 use intelligent_scene_analysis::{
-    estimate_homography_dlt, estimate_homography_ransac, Homography, RansacConfig, SceneError,
-    SplitMix64,
+    estimate_homography_dlt, estimate_homography_ransac, normalize_points, Homography,
+    RansacConfig, SceneError, SplitMix64,
 };
 
 fn ground_truth_projective() -> Homography {
@@ -115,7 +115,18 @@ fn ransac_recovers_homography_with_30_percent_outliers() {
         "expected reprojection RMSE < 0.5 px, got {:.4}",
         r1.rmse_px
     );
-    // Verify none of the gross outliers beyond 10 px from ground truth are marked as inliers.
+    // Verify every gross outlier beyond 10 px from ground truth is excluded from inliers.
+    for i in n_inliers..total {
+        let (tu, tv) = h_true.project(src[i][0], src[i][1]).unwrap();
+        let dist_from_true = (dst[i][0] - tu).hypot(dst[i][1] - tv);
+        if dist_from_true > 10.0 {
+            assert!(
+                !r1.inliers[i],
+                "outlier idx {i} ({dist_from_true:.2} px from truth) falsely marked as inlier"
+            );
+        }
+    }
+
     let mut true_sq_err = 0.0f64;
     for &[sx, sy] in src.iter().take(n_inliers) {
         let (pu, pv) = r1.homography.project(sx, sy).unwrap();
@@ -127,6 +138,73 @@ fn ransac_recovers_homography_with_30_percent_outliers() {
         true_rmse < 0.25,
         "estimated H drifted from ground truth: rmse={true_rmse:.4}"
     );
+}
+
+#[test]
+fn scale_invariance_extreme_coords_and_downscale_dlt() {
+    // Projective scale invariance: 1e-13 * I projects and inverts cleanly.
+    let s = 1.0e-13;
+    let scaled_id = Homography([s, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, s]);
+    assert_eq!(scaled_id.project(42.0, -7.5), Some((42.0, -7.5)));
+    let inv = scaled_id.invert().expect("scaled identity must invert");
+    let prod = scaled_id.matmul(&inv);
+    for (a, b) in prod.0.iter().zip(Homography::identity().0.iter()) {
+        assert!(
+            (a - b).abs() < 1.0e-10,
+            "scaled H*H^-1 mismatch: {a} vs {b}"
+        );
+    }
+
+    // Scaled accumulation in normalize_points handles +-1e308 without overflow.
+    let huge = [
+        [-1.0e308, -1.0e308],
+        [1.0e308, -1.0e308],
+        [1.0e308, 1.0e308],
+        [-1.0e308, 1.0e308],
+    ];
+    let (norm, _, _) = normalize_points(&huge).expect("huge symmetric square should normalize");
+    let mean_r: f64 = norm.iter().map(|&[x, y]| x.hypot(y)).sum::<f64>() / 4.0;
+    assert!((mean_r - std::f64::consts::SQRT_2).abs() < 1.0e-12);
+
+    // Valid uniform downscaling by 1e-5 (raw det = 1e-10 < 1e-9) must succeed.
+    let src = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]];
+    let dst: Vec<[f64; 2]> = src.iter().map(|&[x, y]| [x * 1.0e-5, y * 1.0e-5]).collect();
+    let h_down =
+        estimate_homography_dlt(&src, &dst).expect("1e-5 uniform downscale should succeed");
+    let (u, v) = h_down.project(50.0, 80.0).unwrap();
+    assert!((u - 5.0e-4).abs() < 1.0e-12 && (v - 8.0e-4).abs() < 1.0e-12);
+}
+
+#[test]
+fn ransac_retains_valid_4pt_model_when_refinement_falls_back() {
+    // 4 clean square corners + 1 near-inlier boundary point that preserves valid 4-point fit.
+    let src = [
+        [0.0, 0.0],
+        [100.0, 0.0],
+        [100.0, 100.0],
+        [0.0, 100.0],
+        [50.0, 50.0],
+    ];
+    let dst = [
+        [0.0, 0.0],
+        [100.0, 0.0],
+        [100.0, 100.0],
+        [0.0, 100.0],
+        [50.5, 50.0],
+    ];
+    let res = estimate_homography_ransac(
+        &src,
+        &dst,
+        RansacConfig {
+            iterations: 64,
+            inlier_threshold_px: 1.0,
+            seed: 7,
+            min_inliers: 4,
+        },
+    )
+    .unwrap();
+    assert!(res.inlier_count >= 4);
+    assert!(res.rmse_px < 1.0);
 }
 
 #[test]
@@ -143,17 +221,19 @@ fn ransac_validates_inputs_and_parameters() {
         ),
         Err(SceneError::InvalidParameter(_))
     ));
-    assert!(matches!(
-        estimate_homography_ransac(
-            &pts,
-            &pts,
-            RansacConfig {
-                inlier_threshold_px: 0.0,
-                ..RansacConfig::default()
-            }
-        ),
-        Err(SceneError::InvalidParameter(_))
-    ));
+    for bad_thresh in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::MAX] {
+        assert!(matches!(
+            estimate_homography_ransac(
+                &pts,
+                &pts,
+                RansacConfig {
+                    inlier_threshold_px: bad_thresh,
+                    ..RansacConfig::default()
+                }
+            ),
+            Err(SceneError::InvalidParameter(_))
+        ));
+    }
     assert!(matches!(
         estimate_homography_ransac(
             &pts,
