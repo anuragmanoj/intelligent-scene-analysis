@@ -279,7 +279,7 @@ impl RgbImage {
     /// Converts RGB to 8-bit grayscale using integer BT.601 luma weights.
     pub fn to_gray(&self) -> GrayImage {
         let mut out = Vec::with_capacity(self.width * self.height);
-        for px in self.data.chunks_exact(3) {
+        for px in self.data.as_chunks::<3>().0 {
             let r = u32::from(px[0]);
             let g = u32::from(px[1]);
             let b = u32::from(px[2]);
