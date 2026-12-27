@@ -193,3 +193,134 @@ pub fn harris_corners(
         config.max_keypoints,
     ))
 }
+
+/// Configuration for the FAST-9 corner detector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastConfig {
+    /// Intensity difference threshold `t`.
+    pub threshold: u8,
+    /// Maximum keypoints returned (`0` means unlimited).
+    pub max_keypoints: usize,
+}
+
+impl Default for FastConfig {
+    fn default() -> Self {
+        Self {
+            threshold: 20,
+            max_keypoints: 500,
+        }
+    }
+}
+
+/// 16-pixel radius-3 Bresenham circle offsets `(dx, dy)` in clockwise order.
+const FAST_CIRCLE: [(isize, isize); 16] = [
+    (0, -3),
+    (1, -3),
+    (2, -2),
+    (3, -1),
+    (3, 0),
+    (3, 1),
+    (2, 2),
+    (1, 3),
+    (0, 3),
+    (-1, 3),
+    (-2, 2),
+    (-3, 1),
+    (-3, 0),
+    (-3, -1),
+    (-2, -2),
+    (-1, -3),
+];
+
+/// Detects FAST-9 corners on the 16-pixel Bresenham circle with exact arc score and 3x3 NMS.
+pub fn fast9_corners(image: &GrayImage, config: FastConfig) -> Vec<Keypoint> {
+    let w = image.width();
+    let h = image.height();
+    if w < 7 || h < 7 {
+        return Vec::new();
+    }
+
+    let src = image.as_slice();
+    let t = i16::from(config.threshold);
+    let mut scores = vec![0.0f32; w * h];
+
+    let mut offsets = [0isize; 16];
+    let wi = w as isize;
+    for (i, &(dx, dy)) in FAST_CIRCLE.iter().enumerate() {
+        offsets[i] = dy * wi + dx;
+    }
+
+    for y in 3..(h - 3) {
+        let row = y * w;
+        for x in 3..(w - 3) {
+            let idx = row + x;
+            let center = i16::from(src[idx]);
+
+            // Any 9-pixel contiguous arc on the 16-circle must include two adjacent cardinals.
+            let c0 = i16::from(src[(idx as isize + offsets[0]) as usize]) - center;
+            let c4 = i16::from(src[(idx as isize + offsets[4]) as usize]) - center;
+            let c8 = i16::from(src[(idx as isize + offsets[8]) as usize]) - center;
+            let c12 = i16::from(src[(idx as isize + offsets[12]) as usize]) - center;
+            let bright_possible = (c0 > t || c8 > t) && (c4 > t || c12 > t);
+            let dark_possible = (c0 < -t || c8 < -t) && (c4 < -t || c12 < -t);
+            if !bright_possible && !dark_possible {
+                continue;
+            }
+
+            let mut diffs = [0i16; 16];
+            for (k, &off) in offsets.iter().enumerate() {
+                diffs[k] = i16::from(src[(idx as isize + off) as usize]) - center;
+            }
+
+            let mut bright_run = 0u8;
+            let mut dark_run = 0u8;
+            let mut is_corner = false;
+            for step in 0..24 {
+                let d = diffs[step & 15];
+                if d > t {
+                    bright_run += 1;
+                    dark_run = 0;
+                    if bright_run >= 9 {
+                        is_corner = true;
+                        break;
+                    }
+                } else if d < -t {
+                    dark_run += 1;
+                    bright_run = 0;
+                    if dark_run >= 9 {
+                        is_corner = true;
+                        break;
+                    }
+                } else {
+                    bright_run = 0;
+                    dark_run = 0;
+                }
+            }
+            if !is_corner {
+                continue;
+            }
+
+            // Exact FAST-9 score: max threshold over all 9-pixel contiguous arcs.
+            let mut best_score = 0i16;
+            for start in 0..16 {
+                let mut min_bright = i16::MAX;
+                let mut min_dark = i16::MAX;
+                for k in 0..9 {
+                    let d = diffs[(start + k) & 15];
+                    if d < min_bright {
+                        min_bright = d;
+                    }
+                    if -d < min_dark {
+                        min_dark = -d;
+                    }
+                }
+                best_score = best_score.max(min_bright).max(min_dark);
+            }
+            if best_score > t {
+                scores[idx] = f32::from(best_score);
+            }
+        }
+    }
+
+    nms_3x3_keypoints(&scores, w, h, 3, 0.0, config.max_keypoints)
+}
