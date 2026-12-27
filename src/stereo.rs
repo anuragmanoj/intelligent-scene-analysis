@@ -1,6 +1,6 @@
 //! Stereo block-matching via sliding-window SAD, sub-pixel refinement, and 3D depth projection.
 
-use crate::image::{GrayImage, Image};
+use crate::image::{GrayImage, Image, ImageF32};
 use crate::SceneError;
 
 /// Fixed-point disparity scale (`1/16` pixel per integer step).
@@ -312,4 +312,84 @@ pub fn stereo_sad_disparity(
     }
 
     Ok(DisparityMap(Image::from_vec(w, h, data)?))
+}
+
+/// Projects a fixed-point `DisparityMap` into a metric depth map `Z = f * B / d*`.
+///
+/// Pixels with invalid (`0`) disparity map to `f32::INFINITY`.
+pub fn disparity_to_depth(
+    disparity: &DisparityMap,
+    focal_length_px: f32,
+    baseline_m: f32,
+) -> Result<ImageF32, SceneError> {
+    if !focal_length_px.is_finite() || focal_length_px <= 0.0 {
+        return Err(SceneError::InvalidParameter(
+            "focal_length_px must be finite and > 0.0",
+        ));
+    }
+    if !baseline_m.is_finite() || baseline_m <= 0.0 {
+        return Err(SceneError::InvalidParameter(
+            "baseline_m must be finite and > 0.0",
+        ));
+    }
+    let fb = f64::from(focal_length_px) * f64::from(baseline_m);
+    if !fb.is_finite() || fb <= 0.0 {
+        return Err(SceneError::InvalidParameter(
+            "focal_length_px * baseline_m must be finite and > 0.0",
+        ));
+    }
+
+    let scale = f64::from(DISPARITY_SCALE);
+    let depth_data: Vec<f32> = disparity
+        .0
+        .as_slice()
+        .iter()
+        .map(|&raw| {
+            if raw == 0 {
+                f32::INFINITY
+            } else {
+                let d = f64::from(raw) / scale;
+                (fb / d) as f32
+            }
+        })
+        .collect();
+
+    ImageF32::from_vec(disparity.width(), disparity.height(), depth_data)
+}
+
+/// Camera pinhole intrinsics and stereo baseline for 3D point reprojection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StereoCamera {
+    pub focal_length_px: f32,
+    pub baseline_m: f32,
+    pub cx: f32,
+    pub cy: f32,
+}
+
+/// Reprojects image pixel `(x, y)` with positive disparity `disp_px` to camera-frame `[X, Y, Z]`.
+pub fn reproject_point_3d(x: f32, y: f32, disp_px: f32, camera: StereoCamera) -> Option<[f32; 3]> {
+    if !x.is_finite()
+        || !y.is_finite()
+        || !disp_px.is_finite()
+        || disp_px <= 0.0
+        || !camera.focal_length_px.is_finite()
+        || camera.focal_length_px <= 0.0
+        || !camera.baseline_m.is_finite()
+        || camera.baseline_m <= 0.0
+        || !camera.cx.is_finite()
+        || !camera.cy.is_finite()
+    {
+        return None;
+    }
+    let f = f64::from(camera.focal_length_px);
+    let b = f64::from(camera.baseline_m);
+    let z = (f * b) / f64::from(disp_px);
+    let x3 = (f64::from(x) - f64::from(camera.cx)) * z / f;
+    let y3 = (f64::from(y) - f64::from(camera.cy)) * z / f;
+    let pt = [x3 as f32, y3 as f32, z as f32];
+    if pt.iter().all(|v| v.is_finite()) {
+        Some(pt)
+    } else {
+        None
+    }
 }
