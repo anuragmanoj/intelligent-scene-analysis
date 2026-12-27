@@ -7,6 +7,7 @@ pub mod edges;
 pub mod features;
 pub mod geometry;
 pub mod image;
+pub mod stereo;
 
 pub use edges::{
     canny_edges, gaussian_blur, gaussian_kernel_1d, sobel_gradients, CannyConfig, SobelOutput,
@@ -23,6 +24,7 @@ pub use image::{
     decode_pgm_p5, decode_ppm_p6, encode_pgm_p5, encode_ppm_p6, read_pgm_file, read_ppm_file,
     write_pgm_file, write_ppm_file, BorderMode, GrayImage, Image, ImageF32, RgbImage,
 };
+pub use stereo::{stereo_sad_disparity, DisparityMap, StereoConfig, DISPARITY_SCALE};
 
 /// Errors returned by image, geometry, feature, stereo, and I/O operations.
 #[derive(Debug, Clone, PartialEq, Eq)]

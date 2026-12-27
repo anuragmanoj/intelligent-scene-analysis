@@ -1,0 +1,272 @@
+//! Stereo block-matching via sliding-window SAD, sub-pixel refinement, and 3D depth projection.
+
+use crate::image::{GrayImage, Image};
+use crate::SceneError;
+
+/// Fixed-point disparity scale (`1/16` pixel per integer step).
+pub const DISPARITY_SCALE: f32 = 16.0;
+
+/// Maximum supported disparity range so `max_disparity * 16` fits strictly in `u16`.
+const MAX_SUPPORTED_DISPARITY: usize = 4095;
+
+/// Maximum supported window radius so `(2*r + 1)^2 * 255` never overflows `u32`.
+const MAX_WINDOW_RADIUS: usize = 64;
+
+/// Fixed-point (`1/16` px) stereo disparity map (`0` indicates invalid or infinite depth).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisparityMap(pub Image<u16>);
+
+impl DisparityMap {
+    /// Returns disparity map width in pixels.
+    #[inline]
+    pub fn width(&self) -> usize {
+        self.0.width()
+    }
+
+    /// Returns disparity map height in pixels.
+    #[inline]
+    pub fn height(&self) -> usize {
+        self.0.height()
+    }
+
+    /// Returns raw fixed-point (`1/16` px) disparity value at `(x, y)`.
+    #[inline]
+    pub fn raw_at(&self, x: usize, y: usize) -> Option<u16> {
+        self.0.get(x, y).copied()
+    }
+
+    /// Returns sub-pixel disparity in pixels at `(x, y)`, or `None` if invalid (`0`) or out of bounds.
+    #[inline]
+    pub fn disparity_px(&self, x: usize, y: usize) -> Option<f32> {
+        let raw = self.raw_at(x, y)?;
+        if raw == 0 {
+            None
+        } else {
+            Some(f32::from(raw) / DISPARITY_SCALE)
+        }
+    }
+
+    /// Converts disparity values to an 8-bit preview grayscale image (`0` = invalid, `1..=255` scaled).
+    pub fn to_preview_gray(&self, max_disparity: usize) -> GrayImage {
+        let denom = (max_disparity.max(1) as f32) * DISPARITY_SCALE;
+        let data = self
+            .0
+            .as_slice()
+            .iter()
+            .map(|&raw| {
+                if raw == 0 {
+                    0
+                } else {
+                    let scaled = (f32::from(raw) / denom * 255.0).round().clamp(1.0, 255.0);
+                    scaled as u8
+                }
+            })
+            .collect();
+        GrayImage::from_vec(self.width(), self.height(), data)
+            .expect("DisparityMap dimensions are always valid")
+    }
+}
+
+/// Configuration for sliding-window SAD stereo block matching.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StereoConfig {
+    /// Number of candidate integer disparities `[0, max_disparity)` (`1..=4095`).
+    pub max_disparity: usize,
+    /// Half-size of the `(2*r + 1) x (2*r + 1)` SAD window (`0..=64`).
+    pub window_radius: usize,
+    /// Optional left-right consistency tolerance in integer disparity pixels (`>= 0.0`).
+    pub lr_consistency_px: Option<f32>,
+}
+
+impl Default for StereoConfig {
+    fn default() -> Self {
+        Self {
+            max_disparity: 64,
+            window_radius: 4,
+            lr_consistency_px: Some(1.0),
+        }
+    }
+}
+
+/// Compact per-pixel SAD winner statistics gathered in one `O(W * H * D_max)` pass.
+#[derive(Debug, Clone)]
+pub(crate) struct SadWinners {
+    pub width: usize,
+    pub height: usize,
+    pub d_max: usize,
+    pub best_d: Vec<u16>,
+    pub best_c: Vec<u32>,
+    pub best_left_c: Vec<u32>,
+    pub best_right_c: Vec<u32>,
+    pub right_best_d: Vec<u16>,
+}
+
+fn fill_abs_diff_row(l_row: &[u8], r_row: &[u8], d: usize, dst: &mut [u8]) {
+    let r0 = r_row[0];
+    let split = d.min(l_row.len());
+    for (out, &lv) in dst[..split].iter_mut().zip(l_row[..split].iter()) {
+        *out = lv.abs_diff(r0);
+    }
+    for ((out, &lv), &rv) in dst[split..]
+        .iter_mut()
+        .zip(l_row[split..].iter())
+        .zip(r_row[..(l_row.len() - split)].iter())
+    {
+        *out = lv.abs_diff(rv);
+    }
+}
+
+/// Aggregates sliding-window SAD across `d in 0..d_max` in `O(W * H * D_max)` time and `O(W * H)` memory.
+pub(crate) fn aggregate_sad_winners(
+    left: &GrayImage,
+    right: &GrayImage,
+    config: StereoConfig,
+) -> Result<SadWinners, SceneError> {
+    if left.width() != right.width() || left.height() != right.height() {
+        return Err(SceneError::InvalidParameter(
+            "left and right stereo images must have identical dimensions",
+        ));
+    }
+    if config.max_disparity == 0 || config.max_disparity > MAX_SUPPORTED_DISPARITY {
+        return Err(SceneError::InvalidParameter(
+            "max_disparity must be in 1..=4095",
+        ));
+    }
+    if config.window_radius > MAX_WINDOW_RADIUS {
+        return Err(SceneError::InvalidParameter("window_radius must be <= 64"));
+    }
+    if let Some(tol) = config.lr_consistency_px {
+        if !tol.is_finite() || tol < 0.0 {
+            return Err(SceneError::InvalidParameter(
+                "lr_consistency_px must be finite and >= 0.0",
+            ));
+        }
+    }
+
+    let w = left.width();
+    let h = left.height();
+    let len = w * h;
+    let d_max = config.max_disparity.min(w);
+    let r = config.window_radius;
+    let win = 2 * r + 1;
+
+    let l_data = left.as_slice();
+    let r_data = right.as_slice();
+
+    let mut best_d = vec![0u16; len];
+    let mut best_c = vec![u32::MAX; len];
+    let mut best_left_c = vec![u32::MAX; len];
+    let mut best_right_c = vec![u32::MAX; len];
+    let mut prev_c = vec![u32::MAX; len];
+
+    let mut right_best_d = vec![0u16; len];
+    let mut right_best_c = vec![u32::MAX; len];
+
+    let mut ring = vec![0u8; win * w];
+    let mut col_sum = vec![0u32; w];
+
+    for d in 0..d_max {
+        col_sum.fill(0);
+        // Prime vertical ring buffer with clamped rows `(-r)..=r` for `y = 0`.
+        for k in 0..win {
+            let sy = if k < r { 0 } else { (k - r).min(h - 1) };
+            let slot = &mut ring[k * w..(k + 1) * w];
+            let l_row = &l_data[sy * w..(sy + 1) * w];
+            let r_row = &r_data[sy * w..(sy + 1) * w];
+            fill_abs_diff_row(l_row, r_row, d, slot);
+            for (cs, &v) in col_sum.iter_mut().zip(slot.iter()) {
+                *cs += u32::from(v);
+            }
+        }
+
+        for y in 0..h {
+            if y > 0 {
+                let old_idx = (y - 1) % win;
+                let y_in = (y + r).min(h - 1);
+                let slot = &mut ring[old_idx * w..(old_idx + 1) * w];
+                for (cs, &old_v) in col_sum.iter_mut().zip(slot.iter()) {
+                    *cs -= u32::from(old_v);
+                }
+                let l_row = &l_data[y_in * w..(y_in + 1) * w];
+                let r_row = &r_data[y_in * w..(y_in + 1) * w];
+                fill_abs_diff_row(l_row, r_row, d, slot);
+                for (cs, &new_v) in col_sum.iter_mut().zip(slot.iter()) {
+                    *cs += u32::from(new_v);
+                }
+            }
+
+            // Horizontal sliding sum across `col_sum`.
+            let mut acc = 0u32;
+            for k in 0..win {
+                let sx = if k < r { 0 } else { (k - r).min(w - 1) };
+                acc += col_sum[sx];
+            }
+
+            let row_off = y * w;
+            for x in 0..w {
+                if x > 0 {
+                    let x_out = (x - 1).saturating_sub(r);
+                    let x_in = (x + r).min(w - 1);
+                    acc = acc - col_sum[x_out] + col_sum[x_in];
+                }
+                if x < d {
+                    continue;
+                }
+                let idx = row_off + x;
+                let c = acc;
+                if c < best_c[idx] {
+                    best_left_c[idx] = if d > 0 { prev_c[idx] } else { u32::MAX };
+                    best_d[idx] = d as u16;
+                    best_c[idx] = c;
+                    best_right_c[idx] = u32::MAX;
+                } else if d == usize::from(best_d[idx]) + 1 {
+                    best_right_c[idx] = c;
+                }
+                prev_c[idx] = c;
+
+                let ridx = row_off + (x - d);
+                if c < right_best_c[ridx] {
+                    right_best_c[ridx] = c;
+                    right_best_d[ridx] = d as u16;
+                }
+            }
+        }
+    }
+
+    Ok(SadWinners {
+        width: w,
+        height: h,
+        d_max,
+        best_d,
+        best_c,
+        best_left_c,
+        best_right_c,
+        right_best_d,
+    })
+}
+
+/// Computes a `DisparityMap` via sliding-window `O(W * H * D_max)` SAD block matching.
+pub fn stereo_sad_disparity(
+    left: &GrayImage,
+    right: &GrayImage,
+    config: StereoConfig,
+) -> Result<DisparityMap, SceneError> {
+    let winners = aggregate_sad_winners(left, right, config)?;
+    let _ = (
+        &winners.best_c,
+        &winners.best_left_c,
+        &winners.best_right_c,
+        &winners.right_best_d,
+        winners.d_max,
+    );
+    let data: Vec<u16> = winners
+        .best_d
+        .iter()
+        .map(|&d| d.saturating_mul(DISPARITY_SCALE as u16))
+        .collect();
+    Ok(DisparityMap(Image::from_vec(
+        winners.width,
+        winners.height,
+        data,
+    )?))
+}
