@@ -1,5 +1,7 @@
 //! Stereo block-matching via sliding-window SAD, sub-pixel refinement, and 3D depth projection.
 
+use std::alloc::Layout;
+
 use crate::image::{GrayImage, Image, ImageF32};
 use crate::SceneError;
 
@@ -101,6 +103,16 @@ pub(crate) struct SadWinners {
     pub right_best_d: Vec<u16>,
 }
 
+fn checked_ring_len(win: usize, width: usize) -> Result<usize, SceneError> {
+    let ring_len = win.checked_mul(width).ok_or(SceneError::InvalidParameter(
+        "sliding window ring buffer length overflows usize",
+    ))?;
+    Layout::array::<u8>(ring_len).map_err(|_| {
+        SceneError::InvalidParameter("sliding window ring buffer exceeds isize::MAX")
+    })?;
+    Ok(ring_len)
+}
+
 fn fill_abs_diff_row(l_row: &[u8], r_row: &[u8], d: usize, dst: &mut [u8]) {
     let r0 = r_row[0];
     let split = d.min(l_row.len());
@@ -162,7 +174,8 @@ pub(crate) fn aggregate_sad_winners(
     let mut right_best_d = vec![0u16; len];
     let mut right_best_c = vec![u32::MAX; len];
 
-    let mut ring = vec![0u8; win * w];
+    let ring_len = checked_ring_len(win, w)?;
+    let mut ring = vec![0u8; ring_len];
     let mut col_sum = vec![0u32; w];
 
     for d in 0..d_max {
@@ -340,19 +353,21 @@ pub fn disparity_to_depth(
     }
 
     let scale = f64::from(DISPARITY_SCALE);
-    let depth_data: Vec<f32> = disparity
-        .0
-        .as_slice()
-        .iter()
-        .map(|&raw| {
-            if raw == 0 {
-                f32::INFINITY
-            } else {
-                let d = f64::from(raw) / scale;
-                (fb / d) as f32
+    let mut depth_data = Vec::with_capacity(disparity.0.as_slice().len());
+    for &raw in disparity.0.as_slice() {
+        if raw == 0 {
+            depth_data.push(f32::INFINITY);
+        } else {
+            let d = f64::from(raw) / scale;
+            let z = (fb / d) as f32;
+            if !z.is_finite() || z <= 0.0 {
+                return Err(SceneError::InvalidParameter(
+                    "computed depth overflowed or underflowed f32",
+                ));
             }
-        })
-        .collect();
+            depth_data.push(z);
+        }
+    }
 
     ImageF32::from_vec(disparity.width(), disparity.height(), depth_data)
 }
@@ -387,9 +402,27 @@ pub fn reproject_point_3d(x: f32, y: f32, disp_px: f32, camera: StereoCamera) ->
     let x3 = (f64::from(x) - f64::from(camera.cx)) * z / f;
     let y3 = (f64::from(y) - f64::from(camera.cy)) * z / f;
     let pt = [x3 as f32, y3 as f32, z as f32];
-    if pt.iter().all(|v| v.is_finite()) {
+    if pt.iter().all(|v| v.is_finite()) && pt[2] > 0.0 {
         Some(pt)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_ring_len_rejects_overflow_and_isize_max_exceeded() {
+        assert!(matches!(
+            checked_ring_len(usize::MAX, 2),
+            Err(SceneError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            checked_ring_len(3, (isize::MAX as usize / 2) + 1),
+            Err(SceneError::InvalidParameter(_))
+        ));
+        assert_eq!(checked_ring_len(9, 640), Ok(5760));
     }
 }
