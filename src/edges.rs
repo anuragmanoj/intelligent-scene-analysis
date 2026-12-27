@@ -131,3 +131,84 @@ pub fn gaussian_blur(
 
     ImageF32::from_vec(w, h, out)
 }
+
+/// Output of the 3x3 Sobel gradient operator.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SobelOutput {
+    /// Horizontal derivative approximation `Gx`.
+    pub gx: ImageF32,
+    /// Vertical derivative approximation `Gy`.
+    pub gy: ImageF32,
+    /// Euclidean gradient magnitude `sqrt(Gx^2 + Gy^2)`.
+    pub magnitude: ImageF32,
+}
+
+/// Computes 3x3 Sobel gradients `(Gx, Gy)` and magnitude using clamped borders.
+pub fn sobel_gradients(image: &ImageF32) -> Result<SobelOutput, SceneError> {
+    let w = image.width();
+    let h = image.height();
+    let len = w * h;
+    let mut gx = vec![0.0f32; len];
+    let mut gy = vec![0.0f32; len];
+    let mut magnitude = vec![0.0f32; len];
+    let src = image.as_slice();
+
+    for y in 0..h {
+        let y_prev = y.saturating_sub(1);
+        let y_next = (y + 1).min(h - 1);
+        let r0 = &src[y_prev * w..(y_prev + 1) * w];
+        let r1 = &src[y * w..(y + 1) * w];
+        let r2 = &src[y_next * w..(y_next + 1) * w];
+        let row_off = y * w;
+
+        if w >= 3 {
+            // Left border (x = 0)
+            let dx0 = (-r0[0] + r0[1]) + 2.0 * (-r1[0] + r1[1]) + (-r2[0] + r2[1]);
+            let dy0 = (-r0[0] - 2.0 * r0[0] - r0[1]) + (r2[0] + 2.0 * r2[0] + r2[1]);
+            gx[row_off] = dx0;
+            gy[row_off] = dy0;
+            magnitude[row_off] = dx0.hypot(dy0);
+
+            // Fast interior (x in 1..w-1)
+            for x in 1..(w - 1) {
+                let dx = (-r0[x - 1] + r0[x + 1])
+                    + 2.0 * (-r1[x - 1] + r1[x + 1])
+                    + (-r2[x - 1] + r2[x + 1]);
+                let dy =
+                    (-r0[x - 1] - 2.0 * r0[x] - r0[x + 1]) + (r2[x - 1] + 2.0 * r2[x] + r2[x + 1]);
+                let idx = row_off + x;
+                gx[idx] = dx;
+                gy[idx] = dy;
+                magnitude[idx] = dx.hypot(dy);
+            }
+
+            // Right border (x = w - 1)
+            let last = w - 1;
+            let dx1 = (-r0[last - 1] + r0[last])
+                + 2.0 * (-r1[last - 1] + r1[last])
+                + (-r2[last - 1] + r2[last]);
+            let dy1 = (-r0[last - 1] - 2.0 * r0[last] - r0[last])
+                + (r2[last - 1] + 2.0 * r2[last] + r2[last]);
+            gx[row_off + last] = dx1;
+            gy[row_off + last] = dy1;
+            magnitude[row_off + last] = dx1.hypot(dy1);
+        } else {
+            for x in 0..w {
+                let xl = x.saturating_sub(1);
+                let xr = (x + 1).min(w - 1);
+                let dx = (-r0[xl] + r0[xr]) + 2.0 * (-r1[xl] + r1[xr]) + (-r2[xl] + r2[xr]);
+                let dy = (-r0[xl] - 2.0 * r0[x] - r0[xr]) + (r2[xl] + 2.0 * r2[x] + r2[xr]);
+                let idx = row_off + x;
+                gx[idx] = dx;
+                gy[idx] = dy;
+                magnitude[idx] = dx.hypot(dy);
+            }
+        }
+    }
+
+    Ok(SobelOutput {
+        gx: ImageF32::from_vec(w, h, gx)?,
+        gy: ImageF32::from_vec(w, h, gy)?,
+        magnitude: ImageF32::from_vec(w, h, magnitude)?,
+    })
+}
