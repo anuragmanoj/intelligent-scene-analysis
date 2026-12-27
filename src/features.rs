@@ -382,10 +382,12 @@ impl Default for BriefPattern {
     }
 }
 
-/// Computes BRIEF-256 descriptors for keypoints with a full `31x31` patch inside `image`.
+/// Computes BRIEF-256 descriptors for keypoints whose rounded integer center has a full `31x31`
+/// patch (`center ± BRIEF_PATCH_RADIUS`) inside `image`.
 ///
-/// Keypoints within `BRIEF_PATCH_RADIUS` (`15` px) of any border or with non-finite coordinates
-/// are discarded; surviving `(Keypoint, BriefDesc)` pairs preserve input order.
+/// Keypoint coordinates are rounded to nearest integer pixel centers (`f64::round`); keypoints
+/// with non-finite coordinates or rounded centers within `BRIEF_PATCH_RADIUS` (`15` px) of any
+/// border are discarded. Surviving `(Keypoint, BriefDesc)` pairs preserve input order.
 pub fn compute_brief(
     image: &GrayImage,
     keypoints: &[Keypoint],

@@ -54,15 +54,14 @@ fn harris_detects_square_corners_and_rejects_flat_and_invalid_params() {
         "expected 4 square corners, got {}",
         kps.len()
     );
-    // Every top corner should lie near one of the 4 vertices (20/43, 20/43).
-    for kp in kps.iter().take(4) {
-        let near_x = (kp.x - 20.0).abs() <= 2.0 || (kp.x - 43.0).abs() <= 2.0;
-        let near_y = (kp.y - 20.0).abs() <= 2.0 || (kp.y - 43.0).abs() <= 2.0;
+    let expected_vertices = [(20.0f32, 20.0f32), (43.0, 20.0), (20.0, 43.0), (43.0, 43.0)];
+    for (vx, vy) in expected_vertices {
         assert!(
-            near_x && near_y,
-            "unexpected corner at ({}, {})",
-            kp.x,
-            kp.y
+            kps.iter()
+                .take(4)
+                .any(|kp| (kp.x - vx).abs() <= 2.0 && (kp.y - vy).abs() <= 2.0),
+            "missing Harris corner near ({vx}, {vy}); top 4 = {:?}",
+            &kps[..4]
         );
     }
 
@@ -111,14 +110,14 @@ fn fast9_detects_corners_and_handles_small_images() {
         },
     );
     assert!(kps.len() >= 4, "expected FAST-9 corners, got {}", kps.len());
-    for kp in kps.iter().take(4) {
-        let near_x = (kp.x - 16.0).abs() <= 2.0 || (kp.x - 31.0).abs() <= 2.0;
-        let near_y = (kp.y - 16.0).abs() <= 2.0 || (kp.y - 31.0).abs() <= 2.0;
+    let expected_vertices = [(16.0f32, 16.0f32), (31.0, 16.0), (16.0, 31.0), (31.0, 31.0)];
+    for (vx, vy) in expected_vertices {
         assert!(
-            near_x && near_y,
-            "unexpected FAST corner ({}, {})",
-            kp.x,
-            kp.y
+            kps.iter()
+                .take(4)
+                .any(|kp| (kp.x - vx).abs() <= 2.0 && (kp.y - vy).abs() <= 2.0),
+            "missing FAST-9 corner near ({vx}, {vy}); top 4 = {:?}",
+            &kps[..4]
         );
     }
 
@@ -211,6 +210,34 @@ fn brief_discards_border_keypoints_and_is_deterministic() {
     assert_eq!(d1.len(), 1);
     assert_eq!(d1[0].0.x, 32.0);
     assert_eq!(d1, d2);
+
+    // Rounded-center half-pixel boundary behavior for width = 64 (valid integer centers 15..=48).
+    let half_px = vec![
+        Keypoint {
+            x: 14.4,
+            y: 32.0,
+            response: 1.0,
+        },
+        Keypoint {
+            x: 14.5,
+            y: 32.0,
+            response: 2.0,
+        },
+        Keypoint {
+            x: 48.4,
+            y: 32.0,
+            response: 3.0,
+        },
+        Keypoint {
+            x: 48.5,
+            y: 32.0,
+            response: 4.0,
+        },
+    ];
+    let half_res = compute_brief(&img, &half_px, &p1).unwrap();
+    assert_eq!(half_res.len(), 2);
+    assert_eq!(half_res[0].0.x, 14.5);
+    assert_eq!(half_res[1].0.x, 48.4);
 }
 
 #[test]
