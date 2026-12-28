@@ -70,7 +70,15 @@ pub(crate) fn nms_3x3_keypoints(
     strict_positive: bool,
     max_keypoints: usize,
 ) -> Vec<Keypoint> {
-    if w <= 2 * margin || h <= 2 * margin {
+    if !threshold.is_finite() {
+        return Vec::new();
+    }
+    let margin = margin.max(1);
+    let two_margin = margin.saturating_mul(2);
+    let Some(expected_len) = w.checked_mul(h) else {
+        return Vec::new();
+    };
+    if w <= two_margin || h <= two_margin || scores.len() < expected_len {
         return Vec::new();
     }
     let mut keypoints = Vec::new();
@@ -78,7 +86,7 @@ pub(crate) fn nms_3x3_keypoints(
         let row = y * w;
         for x in margin..(w - margin) {
             let r = scores[row + x];
-            if r < threshold || (strict_positive && r <= 0.0) {
+            if !r.is_finite() || r < threshold || (strict_positive && r <= 0.0) {
                 continue;
             }
             let mut is_max = true;
@@ -495,4 +503,41 @@ pub fn match_brief(
 
     matches.sort_by_key(|m| (m.dist, m.query_idx, m.train_idx));
     Ok(matches)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nms_rejects_nan_and_non_finite_scores_or_thresholds() {
+        let mut scores = [0.0f32; 9];
+        scores[4] = f32::NAN;
+        assert!(nms_3x3_keypoints(&scores, 3, 3, 1, 0.0, false, 0).is_empty());
+
+        scores[4] = f32::INFINITY;
+        assert!(nms_3x3_keypoints(&scores, 3, 3, 1, 0.0, false, 0).is_empty());
+
+        scores[4] = 10.0;
+        assert!(nms_3x3_keypoints(&scores, 3, 3, 1, f32::NAN, false, 0).is_empty());
+        assert!(nms_3x3_keypoints(&scores, 3, 3, 1, f32::INFINITY, false, 0).is_empty());
+        assert!(nms_3x3_keypoints(&scores, 3, 3, 1, f32::NEG_INFINITY, false, 0).is_empty());
+    }
+
+    #[test]
+    fn nms_guards_zero_margin_overflow_and_short_slice() {
+        // margin = 0 with a positive top-left pixel must not underflow `y - 1` or `x - 1`.
+        let scores = [5.0f32, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0];
+        let kps = nms_3x3_keypoints(&scores, 3, 3, 0, 1.0, true, 0);
+        assert_eq!(kps.len(), 1);
+        assert_eq!((kps[0].x, kps[0].y, kps[0].response), (1.0, 1.0, 10.0));
+
+        // Large margin must not overflow `2 * margin`.
+        assert!(nms_3x3_keypoints(&scores, 3, 3, usize::MAX, 0.0, false, 0).is_empty());
+        assert!(nms_3x3_keypoints(&scores, 3, 3, usize::MAX / 2 + 1, 0.0, false, 0).is_empty());
+
+        // Short slice and overflowing `w * h` must return empty without panicking.
+        assert!(nms_3x3_keypoints(&scores[..4], 3, 3, 1, 0.0, false, 0).is_empty());
+        assert!(nms_3x3_keypoints(&scores, usize::MAX, 3, 1, 0.0, false, 0).is_empty());
+    }
 }

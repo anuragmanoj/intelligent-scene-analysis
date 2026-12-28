@@ -51,10 +51,14 @@ impl<T> Image<T> {
         T: Clone,
     {
         let len = checked_alloc_len::<T>(width, height)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(len)
+            .map_err(|_| SceneError::DimensionOverflow { width, height })?;
+        data.resize(len, value);
         Ok(Self {
             width,
             height,
-            data: vec![value; len],
+            data,
         })
     }
 
@@ -304,7 +308,12 @@ impl RgbImage {
             width: gray.width,
             height: gray.height,
         })?;
-        let mut out = Vec::with_capacity(expected);
+        let mut out = Vec::new();
+        out.try_reserve_exact(expected)
+            .map_err(|_| SceneError::DimensionOverflow {
+                width: gray.width,
+                height: gray.height,
+            })?;
         for &v in gray.as_slice() {
             out.push(v);
             out.push(v);
