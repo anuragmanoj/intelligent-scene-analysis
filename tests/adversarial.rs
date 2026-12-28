@@ -37,9 +37,17 @@ fn non_finite_and_zero_homography_coefficients_return_none() {
 
 #[test]
 fn oversized_image_allocation_returns_err_instead_of_aborting() {
-    let err = Image::<u8>::new(isize::MAX as usize, 1, 1)
-        .expect_err("isize::MAX allocation must fail gracefully");
-    assert!(matches!(err, SceneError::DimensionOverflow { .. }));
+    let err_cap = Image::<u8>::new((isize::MAX as usize) + 1, 1, 1)
+        .expect_err("capacity above isize::MAX must fail deterministically");
+    assert!(matches!(err_cap, SceneError::DimensionOverflow { .. }));
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        let err = Image::<u8>::new(isize::MAX as usize, 1, 1).expect_err(
+            "isize::MAX allocation on 64-bit must fail gracefully via try_reserve_exact",
+        );
+        assert!(matches!(err, SceneError::DimensionOverflow { .. }));
+    }
 
     let err_zero = Image::<u8>::new(0, 10, 0).expect_err("zero width must fail");
     assert!(matches!(err_zero, SceneError::InvalidDimensions { .. }));

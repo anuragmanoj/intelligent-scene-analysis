@@ -536,7 +536,8 @@ mod tests {
         assert!(nms_3x3_keypoints(&scores, 3, 3, usize::MAX, 0.0, false, 0).is_empty());
         assert!(nms_3x3_keypoints(&scores, 3, 3, usize::MAX / 2 + 1, 0.0, false, 0).is_empty());
 
-        // Short slice must return empty without panicking.
+        // Short slice and overflowing `w * h` must return empty without panicking.
         assert!(nms_3x3_keypoints(&scores[..4], 3, 3, 1, 0.0, false, 0).is_empty());
+        assert!(nms_3x3_keypoints(&scores, usize::MAX, 3, 1, 0.0, false, 0).is_empty());
     }
 }
