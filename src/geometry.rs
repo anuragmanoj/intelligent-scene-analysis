@@ -23,14 +23,13 @@ impl Homography {
             return None;
         }
         let max_abs = self.max_abs_coeff()?;
-        let s = 1.0 / max_abs;
         let h = &self.0;
-        let w = (h[6] * s) * x + (h[7] * s) * y + (h[8] * s);
+        let w = (h[6] / max_abs) * x + (h[7] / max_abs) * y + (h[8] / max_abs);
         if !w.is_finite() || w.abs() < MIN_SCALE {
             return None;
         }
-        let u = ((h[0] * s) * x + (h[1] * s) * y + (h[2] * s)) / w;
-        let v = ((h[3] * s) * x + (h[4] * s) * y + (h[5] * s)) / w;
+        let u = ((h[0] / max_abs) * x + (h[1] / max_abs) * y + (h[2] / max_abs)) / w;
+        let v = ((h[3] / max_abs) * x + (h[4] / max_abs) * y + (h[5] / max_abs)) / w;
         if u.is_finite() && v.is_finite() {
             Some((u, v))
         } else {

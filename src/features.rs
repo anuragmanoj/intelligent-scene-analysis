@@ -70,7 +70,15 @@ pub(crate) fn nms_3x3_keypoints(
     strict_positive: bool,
     max_keypoints: usize,
 ) -> Vec<Keypoint> {
-    if w <= 2 * margin || h <= 2 * margin {
+    if !threshold.is_finite() {
+        return Vec::new();
+    }
+    let margin = margin.max(1);
+    let two_margin = margin.saturating_mul(2);
+    let Some(expected_len) = w.checked_mul(h) else {
+        return Vec::new();
+    };
+    if w <= two_margin || h <= two_margin || scores.len() < expected_len {
         return Vec::new();
     }
     let mut keypoints = Vec::new();
@@ -78,7 +86,7 @@ pub(crate) fn nms_3x3_keypoints(
         let row = y * w;
         for x in margin..(w - margin) {
             let r = scores[row + x];
-            if r < threshold || (strict_positive && r <= 0.0) {
+            if !r.is_finite() || r < threshold || (strict_positive && r <= 0.0) {
                 continue;
             }
             let mut is_max = true;
